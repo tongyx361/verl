@@ -697,16 +697,21 @@ The log metrics printed at each iteration of the reinforcement-learning algorith
 | `response_length/mean` | Mean response length (including aborted samples) |
 | `response_length/max` | Max response length |
 | `response_length/min` | Min response length |
-| `response_length/clip_ratio` | The ratio of responses reaching the maximum length |
+| `response_length/clip_ratio` | The ratio of responses reaching the configured maximum length |
+| `effective_response_length/mean` | Mean LLM-generated response token count (`response_mask=1`, excluding tool/observation tokens) |
+| `effective_response_length/max` | Max LLM-generated response token count (`response_mask=1`) |
+| `effective_response_length/min` | Min LLM-generated response token count (`response_mask=1`) |
 | `response_length_non_aborted/mean` | Mean response length for non-aborted samples |
 | `response_length_non_aborted/max` | Max response length for non-aborted samples |
 | `response_length_non_aborted/min` | Min response length for non-aborted samples |
-| `response_length_non_aborted/clip_ratio` | The ratio of non-aborted responses reaching the maximum length |
+| `response_length_non_aborted/clip_ratio` | The ratio of non-aborted responses reaching the configured maximum length |
 | `response/aborted_ratio` | The ratio of aborted samples (response length is 0) |
 | `prompt_length/mean` | Mean prompt length |
 | `prompt_length/max` | Max prompt length |
 | `prompt_length/min` | Min prompt length |
-| `prompt_length/clip_ratio` | The ratio of prompts reaching the maximum length |
+| `prompt_length/clip_ratio` | The ratio of prompts reaching the configured maximum length |
+| `training/non_padding_samples` | Number of real (non-padding) trajectories in this step |
+| `training/padding_samples` | Number of synthetic DP-divisibility padding trajectories in this step |
 | `num_turns/mean` | Mean number of multi-turn dialogue turns (only printed for multi-turn dialogue) |
 | `num_turns/max` | Max number of multi-turn dialogue turns (only printed for multi-turn dialogue) |
 | `num_turns/min` | Min number of multi-turn dialogue turns (only printed for multi-turn dialogue) |
@@ -741,9 +746,12 @@ The log metrics printed at each iteration of the reinforcement-learning algorith
 
 | Metric | Description |
 |------|------|
-| `perf/total_num_tokens` | Total number of tokens processed in this step |
+| `perf/total_num_tokens` | Total number of non-padding sequence tokens (`prompt + response`) processed in this step |
+| `perf/total_prompt_tokens` | Total number of non-padding prompt tokens in this step |
+| `perf/total_response_tokens` | Total number of non-padding response-span tokens in this step |
+| `perf/effective_response_tokens` | Total number of non-padding LLM-generated response tokens (`response_mask=1`) in this step |
 | `perf/time_per_step` | Total time of this step (seconds) |
-| `perf/throughput` | Throughput: tokens / (time * n_gpus) |
+| `perf/throughput` | Effective token throughput: non-padding tokens / (time * n_gpus) |
 | `perf/max_memory_allocated_gb` | Max GPU allocated memory (GB) |
 | `perf/max_memory_reserved_gb` | Max GPU reserved memory (GB) |
 | `perf/cpu_memory_used_gb` | CPU used memory (GB) |

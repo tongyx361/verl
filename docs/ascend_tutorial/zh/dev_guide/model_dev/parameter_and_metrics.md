@@ -692,16 +692,21 @@ Actor 的 checkpoint/profiler 使用以下完整路径，通用结构在 1.4 节
 | `response_length/mean` | 响应长度均值（含中止样本） |
 | `response_length/max` | 响应长度最大值 |
 | `response_length/min` | 响应长度最小值 |
-| `response_length/clip_ratio` | 响应长度达到最大长度的比例 |
+| `response_length/clip_ratio` | 响应长度达到配置最大长度的比例 |
+| `effective_response_length/mean` | 模型生成有效响应 token 数均值（`response_mask=1`，不含工具/环境观测 token） |
+| `effective_response_length/max` | 模型生成有效响应 token 数最大值（`response_mask=1`） |
+| `effective_response_length/min` | 模型生成有效响应 token 数最小值（`response_mask=1`） |
 | `response_length_non_aborted/mean` | 非中止样本的响应长度均值 |
 | `response_length_non_aborted/max` | 非中止样本的响应长度最大值 |
 | `response_length_non_aborted/min` | 非中止样本的响应长度最小值 |
-| `response_length_non_aborted/clip_ratio` | 非中止样本的响应长度达到最大长度的比例 |
+| `response_length_non_aborted/clip_ratio` | 非中止样本的响应长度达到配置最大长度的比例 |
 | `response/aborted_ratio` | 中止样本（响应长度为0）的比例 |
 | `prompt_length/mean` | 提示长度均值 |
 | `prompt_length/max` | 提示长度最大值 |
 | `prompt_length/min` | 提示长度最小值 |
-| `prompt_length/clip_ratio` | 提示长度达到最大长度的比例 |
+| `prompt_length/clip_ratio` | 提示长度达到配置最大长度的比例 |
+| `training/non_padding_samples` | 本步真实（非合成 padding）样本轨迹数 |
+| `training/padding_samples` | 本步用于 DP 整除对齐的合成 padding 样本数 |
 | `num_turns/mean` | 多轮对话轮数均值（仅多轮对话时打印） |
 | `num_turns/max` | 多轮对话轮数最大值（仅多轮对话时打印） |
 | `num_turns/min` | 多轮对话轮数最小值（仅多轮对话时打印） |
@@ -736,9 +741,12 @@ Actor 的 checkpoint/profiler 使用以下完整路径，通用结构在 1.4 节
 
 | 指标 | 说明 |
 |------|------|
-| `perf/total_num_tokens` | 本步处理的总token数 |
+| `perf/total_num_tokens` | 本步处理的有效（非合成 padding）序列总 token 数（`prompt + response`） |
+| `perf/total_prompt_tokens` | 本步有效（非合成 padding）提示总 token 数 |
+| `perf/total_response_tokens` | 本步有效（非合成 padding）响应区间总 token 数 |
+| `perf/effective_response_tokens` | 本步模型生成有效响应总 token 数（`response_mask=1`） |
 | `perf/time_per_step` | 本步总耗时（秒） |
-| `perf/throughput` | 吞吐量：tokens / (time * n_gpus) |
+| `perf/throughput` | 有效 token 吞吐量：有效 tokens / (time * n_gpus) |
 | `perf/max_memory_allocated_gb` | GPU最大已分配内存（GB） |
 | `perf/max_memory_reserved_gb` | GPU最大预留内存（GB） |
 | `perf/cpu_memory_used_gb` | CPU已使用内存（GB） |

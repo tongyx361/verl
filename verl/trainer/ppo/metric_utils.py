@@ -17,6 +17,7 @@ Metrics related to the PPO trainer.
 
 import logging
 from collections import defaultdict
+from collections.abc import Mapping
 from functools import partial
 from typing import Any, Callable
 
@@ -428,7 +429,58 @@ class RolloutMoELoadBalanceMetricsAccumulator:
         return metrics
 
 
-def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str, Any]:
+def compute_effective_token_metrics(
+    prompts: torch.Tensor,
+    responses: torch.Tensor,
+    response_mask: torch.Tensor,
+    non_padding_mask: Any,
+) -> dict[str, int]:
+    """Count real (non-padding) prompt, response-span, and generated tokens from jagged tensors.
+
+    Synthetic filler rows inserted by ``upsample_batch_to_divisible_size`` (``is_padding=True``)
+    are excluded. Prompt and response lengths come directly from jagged row offsets rather than
+    token-ID heuristics (token ID 0 can be a legitimate vocabulary token), while ``response_mask``
+    distinguishes LLM-generated response tokens from interleaved tool/environment observations.
+    """
+    row_lengths: list[torch.Tensor] = []
+    for name, tokens in (("prompts", prompts), ("responses", responses), ("response_mask", response_mask)):
+        if not tokens.is_nested or tokens.layout != torch.jagged or tokens.dim() != 2:
+            raise ValueError(f"Effective token metrics require 2D jagged tensors for {name}")
+        lengths = tokens.lengths()
+        row_lengths.append(lengths if lengths is not None else tokens.offsets().diff())
+    prompt_lengths, response_lengths, mask_lengths = row_lengths
+    device = prompt_lengths.device
+    response_lengths = response_lengths.to(device=device)
+    mask_lengths = mask_lengths.to(device=device)
+    if not torch.equal(response_lengths, mask_lengths):
+        raise ValueError("response_mask jagged row lengths must match responses")
+
+    valid = torch.as_tensor(non_padding_mask, dtype=torch.bool, device=device)
+    if valid.ndim != 1 or prompt_lengths.shape != valid.shape or response_lengths.shape != valid.shape:
+        raise ValueError("non_padding_mask must be 1D and align with prompt/response rows")
+
+    prompt_tokens = int(prompt_lengths[valid].sum().item())
+    response_tokens = int(response_lengths[valid].sum().item())
+    effective_response_tokens = sum(
+        int(mask_row.bool().sum().item())
+        for mask_row, keep in zip(response_mask.unbind(), valid.tolist(), strict=True)
+        if keep
+    )
+    return {
+        "perf/total_prompt_tokens": prompt_tokens,
+        "perf/total_response_tokens": response_tokens,
+        "perf/effective_response_tokens": effective_response_tokens,
+        "training/non_padding_samples": int(valid.sum().item()),
+        "training/padding_samples": int((~valid).sum().item()),
+    }
+
+
+def compute_data_metrics(
+    batch: DataProto,
+    use_critic: bool = True,
+    max_prompt_length: int | None = None,
+    max_response_length: int | None = None,
+) -> dict[str, Any]:
     """
     Computes various metrics from a batch of data for PPO training.
 
@@ -439,6 +491,10 @@ def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str,
     Args:
         batch: A DataProto object containing batch data with token-level scores, rewards, advantages, etc.
         use_critic: Whether to include critic-specific metrics. Defaults to True.
+        max_prompt_length: Configured prompt truncation ceiling. When omitted, falls back to
+            ``batch.meta_info["max_prompt_length"]`` and then ``batch.batch["prompts"].shape[-1]``.
+        max_response_length: Configured response length ceiling. When omitted, falls back to
+            ``batch.meta_info["max_response_length"]`` and then ``batch.batch["responses"].shape[-1]``.
 
     Returns:
         A dictionary of metrics including:
@@ -449,6 +505,7 @@ def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str,
             - critic/values/mean, max, min: Statistics about critic values (if use_critic=True)
             - critic/vf_explained_var: Explained variance of the value function (if use_critic=True)
             - response_length/mean, max, min, clip_ratio: Statistics about response lengths
+            - effective_response_length/mean, max, min: Statistics about active (response_mask=1) response tokens
             - prompt_length/mean, max, min, clip_ratio: Statistics about prompt lengths
             - num_turns/mean, max, min: Statistics about the number of multi-turn conversations
     """
@@ -458,10 +515,20 @@ def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str,
     advantages = batch.batch["advantages"]
     returns = batch.batch["returns"]
 
-    max_prompt_length = batch.batch["prompts"].shape[-1]
-    max_response_length = batch.batch["responses"].shape[-1]
+    # V1 compacts jagged prompts/responses to the batch's observed maximum length rather than the
+    # configured cap; honor explicit/meta_info caps so clip_ratio is not inflated on unclipped steps.
+    meta_info = batch.meta_info if isinstance(getattr(batch, "meta_info", None), Mapping) else {}
+    if max_prompt_length is None:
+        max_prompt_length = meta_info.get("max_prompt_length")
+    if max_prompt_length is None:
+        max_prompt_length = int(batch.batch["prompts"].shape[-1])
+    if max_response_length is None:
+        max_response_length = meta_info.get("max_response_length")
+    if max_response_length is None:
+        max_response_length = int(batch.batch["responses"].shape[-1])
 
     response_mask = batch.batch["response_mask"].bool()
+    effective_response_length = response_mask.sum(-1).float()
 
     response_info = _compute_response_info(batch)
     prompt_length = response_info["prompt_length"]
@@ -510,7 +577,7 @@ def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str,
 
     # Aborted samples and non-aborted response length statistics
     # response_length_non_aborted/*: statistics computed on non-aborted samples only
-    aborted_ratio = torch.mean(aborted_mask.float()).detach().item()
+    aborted_ratio = torch.mean(aborted_mask.float()).detach().item() if aborted_mask.numel() > 0 else float("nan")
 
     non_aborted_response_length = response_length[non_aborted_mask]
     if non_aborted_response_length.numel() > 0:
@@ -518,7 +585,9 @@ def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str,
         non_aborted_response_length_max = torch.max(non_aborted_response_length).detach().item()
         non_aborted_response_length_min = torch.min(non_aborted_response_length).detach().item()
         non_aborted_response_length_clip_ratio = (
-            torch.mean(torch.eq(non_aborted_response_length, max_response_length).float()).detach().item()
+            torch.mean(torch.ge(non_aborted_response_length, max_response_length).float()).detach().item()
+            if max_response_length > 0
+            else 0.0
         )
     else:
         logger.warning("All samples are aborted, returning default response length metrics")
@@ -553,6 +622,34 @@ def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str,
     else:
         critic_value_metrics = {}
 
+    if response_length.numel() > 0:
+        response_length_mean = torch.mean(response_length).detach().item()
+        response_length_max = torch.max(response_length).detach().item()
+        response_length_min = torch.min(response_length).detach().item()
+        response_length_clip_ratio = (
+            torch.mean(torch.ge(response_length, max_response_length).float()).detach().item()
+            if max_response_length > 0
+            else 0.0
+        )
+        effective_response_length_mean = torch.mean(effective_response_length).detach().item()
+        effective_response_length_max = torch.max(effective_response_length).detach().item()
+        effective_response_length_min = torch.min(effective_response_length).detach().item()
+    else:
+        response_length_mean = response_length_max = response_length_min = response_length_clip_ratio = float("nan")
+        effective_response_length_mean = effective_response_length_max = effective_response_length_min = float("nan")
+
+    if prompt_length.numel() > 0:
+        prompt_length_mean = torch.mean(prompt_length).detach().item()
+        prompt_length_max = torch.max(prompt_length).detach().item()
+        prompt_length_min = torch.min(prompt_length).detach().item()
+        prompt_length_clip_ratio = (
+            torch.mean(torch.ge(prompt_length, max_prompt_length).float()).detach().item()
+            if max_prompt_length > 0
+            else 0.0
+        )
+    else:
+        prompt_length_mean = prompt_length_max = prompt_length_min = prompt_length_clip_ratio = float("nan")
+
     metrics = {
         # score
         "critic/score/mean": score_mean,
@@ -572,12 +669,14 @@ def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str,
         "critic/returns/min": returns_min,
         **critic_value_metrics,
         # response length
-        "response_length/mean": torch.mean(response_length).detach().item(),
-        "response_length/max": torch.max(response_length).detach().item(),
-        "response_length/min": torch.min(response_length).detach().item(),
-        "response_length/clip_ratio": torch.mean(torch.eq(response_length, max_response_length).float())
-        .detach()
-        .item(),
+        "response_length/mean": response_length_mean,
+        "response_length/max": response_length_max,
+        "response_length/min": response_length_min,
+        "response_length/clip_ratio": response_length_clip_ratio,
+        # effective (LLM-generated, response_mask=1) response length
+        "effective_response_length/mean": effective_response_length_mean,
+        "effective_response_length/max": effective_response_length_max,
+        "effective_response_length/min": effective_response_length_min,
         # response length (non-aborted only)
         # These statistics exclude aborted samples to avoid skew from zeros
         "response_length_non_aborted/mean": non_aborted_response_length_mean,
@@ -588,24 +687,32 @@ def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str,
         # Fraction of samples whose response length is zero
         "response/aborted_ratio": aborted_ratio,
         # prompt length
-        "prompt_length/mean": torch.mean(prompt_length).detach().item(),
-        "prompt_length/max": torch.max(prompt_length).detach().item(),
-        "prompt_length/min": torch.min(prompt_length).detach().item(),
-        "prompt_length/clip_ratio": torch.mean(torch.eq(prompt_length, max_prompt_length).float()).detach().item(),
+        "prompt_length/mean": prompt_length_mean,
+        "prompt_length/max": prompt_length_max,
+        "prompt_length/min": prompt_length_min,
+        "prompt_length/clip_ratio": prompt_length_clip_ratio,
     }
 
     # multi-turn conversation
     if "__num_turns__" in batch.non_tensor_batch:
         num_turns = batch.non_tensor_batch["__num_turns__"]
-        metrics["num_turns/min"] = num_turns.min()
-        metrics["num_turns/max"] = num_turns.max()
-        metrics["num_turns/mean"] = num_turns.mean()
+        if len(num_turns) > 0:
+            metrics["num_turns/min"] = num_turns.min()
+            metrics["num_turns/max"] = num_turns.max()
+            metrics["num_turns/mean"] = num_turns.mean()
+        else:
+            metrics["num_turns/min"] = metrics["num_turns/max"] = metrics["num_turns/mean"] = float("nan")
 
     if "tool_call_counts" in batch.non_tensor_batch:
         tool_call_counts = batch.non_tensor_batch["tool_call_counts"]
-        metrics["tool_call_counts/min"] = tool_call_counts.min()
-        metrics["tool_call_counts/max"] = tool_call_counts.max()
-        metrics["tool_call_counts/mean"] = tool_call_counts.mean()
+        if len(tool_call_counts) > 0:
+            metrics["tool_call_counts/min"] = tool_call_counts.min()
+            metrics["tool_call_counts/max"] = tool_call_counts.max()
+            metrics["tool_call_counts/mean"] = tool_call_counts.mean()
+        else:
+            metrics["tool_call_counts/min"] = float("nan")
+            metrics["tool_call_counts/max"] = float("nan")
+            metrics["tool_call_counts/mean"] = float("nan")
 
     return metrics
 
@@ -629,17 +736,22 @@ def compute_timing_metrics(batch: DataProto, timing_raw: dict[str, float]) -> di
 
     Note:
         Different stages use different token counts for normalization:
-        - "gen" uses only response tokens
-        - Other stages ("ref", "values", "adv", "update_critic", "update_actor") use all tokens
+        - "gen" uses effective LLM-generated response tokens (``response_mask`` when present,
+          otherwise ``response_length``) so multi-turn tool observations do not dilute rollout latency
+        - Other stages ("ref", "values", "adv", "update_critic", "update_actor") use all sequence tokens
           (prompt + response)
     """
     response_info = _compute_response_info(batch)
     num_prompt_tokens = torch.sum(response_info["prompt_length"]).item()
     num_response_tokens = torch.sum(response_info["response_length"]).item()
+    if "response_mask" in batch.batch:
+        num_gen_tokens = float(batch.batch["response_mask"].bool().sum().item())
+    else:
+        num_gen_tokens = num_response_tokens
     num_overall_tokens = num_prompt_tokens + num_response_tokens
 
     num_tokens_of_section = {
-        "gen": num_response_tokens,
+        "gen": num_gen_tokens,
         **{name: num_overall_tokens for name in ["ref", "values", "adv", "update_critic", "update_actor"]},
     }
 
@@ -686,11 +798,11 @@ def compute_throughout_metrics(batch: DataProto, timing_raw: dict[str, float], n
     return {
         "perf/total_num_tokens": total_num_tokens,
         "perf/time_per_step": time,
-        "perf/throughput": total_num_tokens / (time * n_gpus),
+        "perf/throughput": total_num_tokens / (time * n_gpus) if time > 0 and n_gpus > 0 else 0.0,
     }
 
 
-def compute_variance_proxy_metrics(batch: DataProto, gradient_norm: float = None) -> dict[str, float]:
+def compute_variance_proxy_metrics(batch: DataProto, gradient_norm: float | None = None) -> dict[str, float]:
     """
     Compute variance proxy metrics using the simplified expected squared norm approach.
 
@@ -705,10 +817,15 @@ def compute_variance_proxy_metrics(batch: DataProto, gradient_norm: float = None
 
     Where W(τ) = Σ_t[1 - 2π_t(y_t) + Σπ²] is the score-norm proxy.
     """
-    metrics = {}
+    metrics: dict[str, float] = {}
 
     # Check if we have the necessary data (sum_pi_squared is required for W-score)
-    if "sum_pi_squared" not in batch.batch or "old_log_probs" not in batch.batch or "advantages" not in batch.batch:
+    if (
+        "sum_pi_squared" not in batch.batch
+        or "old_log_probs" not in batch.batch
+        or "advantages" not in batch.batch
+        or batch.batch["advantages"].shape[0] == 0
+    ):
         return metrics
 
     # Compute W(τ) = Σ_t[1 - 2π_t(y_t) + Σπ²]

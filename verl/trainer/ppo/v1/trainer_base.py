@@ -51,6 +51,7 @@ from verl.trainer.ppo.core_algos import agg_loss
 from verl.trainer.ppo.metric_utils import (
     RolloutMoELoadBalanceMetricsAccumulator,
     compute_data_metrics,
+    compute_effective_token_metrics,
     compute_moe_lb_metrics,
     compute_throughout_metrics,
     compute_timing_metrics,
@@ -1317,11 +1318,17 @@ class PPOTrainer(ABC):
         self._dump_futures.clear()
         self._dump_executor.shutdown(wait=True)
 
-    def _log_rollout_data(self, batch: KVBatchMeta, timing_raw: dict, rollout_data_dir: str):
-        """Fetch rollout data from TransferQueue and dump sorted by uid."""
+    def _log_rollout_data(self, batch: KVBatchMeta, timing_raw: dict, rollout_data_dir: str) -> None:
+        """Fetch rollout data from TransferQueue and dump non-padding samples sorted by uid."""
         with marked_timer("dump_rollout_generations", timing_raw, color="green"):
+            # Exclude synthetic DP-divisibility filler rows inserted by upsample_batch_to_divisible_size.
+            non_padding_keys = [
+                key for key, tag in zip(batch.keys, batch.tags, strict=True) if not tag.get("is_padding", False)
+            ]
+            if not non_padding_keys:
+                return
             fields = ["uid", "prompts", "responses", "rm_scores", "reward_model"]
-            data = tq.kv_batch_get(keys=batch.keys, partition_id=batch.partition_id, select_fields=fields)
+            data = tq.kv_batch_get(keys=non_padding_keys, partition_id=batch.partition_id, select_fields=fields)
             data["prompts"] = data["prompts"].to_padded_tensor(padding=self.tokenizer.pad_token_id)
             data["responses"] = data["responses"].to_padded_tensor(padding=self.tokenizer.pad_token_id)
 
@@ -1336,7 +1343,7 @@ class PPOTrainer(ABC):
             else:
                 gts = [None] * len(uids)
 
-            sort_keys = [tq_schema.parse_trajectory_key(key) or (key, 0, 0) for key in batch.keys]
+            sort_keys = [tq_schema.parse_trajectory_key(key) or (key, 0, 0) for key in non_padding_keys]
             sorted_indices = sorted(range(len(sort_keys)), key=lambda i: sort_keys[i])
 
             inputs = [inputs[i] for i in sorted_indices]
@@ -1344,7 +1351,7 @@ class PPOTrainer(ABC):
             gts = [gts[i] for i in sorted_indices]
             scores = [scores[i] for i in sorted_indices]
 
-            reward_extra_infos_dict = {"uid": [batch.keys[i] for i in sorted_indices]}
+            reward_extra_infos_dict = {"uid": [non_padding_keys[i] for i in sorted_indices]}
 
             self._dump_generations(
                 inputs=inputs,
@@ -1878,18 +1885,46 @@ class PPOTrainer(ABC):
                 spec_verifies = [extra_field["spec_num_verify_steps"] for extra_field in extra_fields]
         return {"data": data, "spec_decode": (spec_drafts, spec_accepts, spec_verifies)}
 
-    def _compute_metrics(self, batch: KVBatchMeta, metric_data: dict, metrics, timing_raw, global_steps, epoch):
+    def _compute_metrics(
+        self,
+        batch: KVBatchMeta,
+        metric_data: dict[str, Any],
+        metrics: dict[str, Any],
+        timing_raw: dict[str, float],
+        global_steps: int,
+        epoch: int | None,
+    ) -> None:
         non_padding_mask = np.array([not tag.get("is_padding", False) for tag in batch.tags], dtype=bool)
         moe_lb_metrics_interval = self.config.actor_rollout_ref.rollout.get("moe_load_balance_metrics_interval", 0)
         data = metric_data["data"]
         spec_drafts, spec_accepts, spec_verifies = metric_data["spec_decode"]
 
         num_turns = np.array(data.pop("num_turns").tolist())
-        prompt_length = data["prompts"].offsets().diff()
-        response_length = data["responses"].offsets().diff()
-        global_token_num = (prompt_length + response_length).tolist()
+        step_token_metrics = compute_effective_token_metrics(
+            prompts=data["prompts"],
+            responses=data["responses"],
+            response_mask=data["response_mask"],
+            non_padding_mask=non_padding_mask,
+        )
+        prompts_lengths = data["prompts"].lengths()
+        prompt_length = prompts_lengths if prompts_lengths is not None else data["prompts"].offsets().diff()
+        responses_lengths = data["responses"].lengths()
+        response_length = responses_lengths if responses_lengths is not None else data["responses"].offsets().diff()
+        valid_mask_t = torch.as_tensor(non_padding_mask, dtype=torch.bool, device=prompt_length.device)
+        effective_global_token_num = (prompt_length + response_length.to(prompt_length.device))[valid_mask_t].tolist()
         min_global_steps = np.array([tag["min_global_steps"] for tag in batch.tags], dtype=int)[non_padding_mask]
         max_global_steps = np.array([tag["max_global_steps"] for tag in batch.tags], dtype=int)[non_padding_mask]
+
+        max_prompt_length = OmegaConf.select(
+            self.config,
+            "actor_rollout_ref.rollout.prompt_length",
+            default=OmegaConf.select(self.config, "data.max_prompt_length", default=None),
+        )
+        max_response_length = OmegaConf.select(
+            self.config,
+            "actor_rollout_ref.rollout.response_length",
+            default=OmegaConf.select(self.config, "data.max_response_length", default=None),
+        )
 
         data = data.to_padded_tensor()
         data["token_level_scores"] = data["rm_scores"]
@@ -1897,19 +1932,26 @@ class PPOTrainer(ABC):
             data["token_level_rewards"] = data["rm_scores"]
         data["prompt_length"] = prompt_length.float()
         data["response_length"] = response_length.float()
-        batch = DataProto(batch=data, meta_info={"global_token_num": global_token_num})
-        metrics_batch = batch.select_idxs(non_padding_mask) if non_padding_mask.any() else batch
+        meta_info: dict[str, Any] = {"global_token_num": effective_global_token_num}
+        if max_prompt_length is not None:
+            meta_info["max_prompt_length"] = int(max_prompt_length)
+        if max_response_length is not None:
+            meta_info["max_response_length"] = int(max_response_length)
+        full_batch = DataProto(batch=data, meta_info=meta_info)
+        # Filter unconditionally so synthetic DP-padding rows never contaminate data, timing, or throughput metrics.
+        metrics_batch = full_batch.select_idxs(non_padding_mask)
         # Expose per-row turn counts under the V0 schema (agent_loop writes
         # ``__num_turns__`` into the non-tensor batch) so compute_data_metrics
         # emits the V0-compatible ``num_turns/{mean,max,min}`` tags in addition
         # to the ``training/num_turns/*`` names computed below.
-        num_turns_for_metrics = num_turns[non_padding_mask] if non_padding_mask.any() else num_turns
+        num_turns_for_metrics = num_turns[non_padding_mask]
         metrics_batch.non_tensor_batch["__num_turns__"] = np.asarray(num_turns_for_metrics, dtype=np.int32)
 
         # 2. compute metrics
         metrics["training/global_step"] = global_steps
         if epoch is not None:
             metrics["training/epoch"] = epoch
+        metrics.update(step_token_metrics)
         metrics.update(
             compute_moe_lb_metrics(
                 metrics_batch=metrics_batch,
@@ -1919,22 +1961,29 @@ class PPOTrainer(ABC):
             )
         )
         metrics.update(compute_data_metrics(batch=metrics_batch, use_critic=self.use_critic))
-        metrics.update(compute_timing_metrics(batch=batch, timing_raw=timing_raw))
+        metrics.update(compute_timing_metrics(batch=metrics_batch, timing_raw=timing_raw))
         n_gpus = self._get_n_gpus_for_throughput()
-        metrics.update(compute_throughout_metrics(batch=batch, timing_raw=timing_raw, n_gpus=n_gpus))
+        metrics.update(compute_throughout_metrics(batch=metrics_batch, timing_raw=timing_raw, n_gpus=n_gpus))
         gradient_norm = metrics.get("actor/grad_norm", None)
         metrics.update(compute_variance_proxy_metrics(batch=metrics_batch, gradient_norm=gradient_norm))
 
         # 3. other auxiliary metrics
-        if non_padding_mask.any():
-            num_turns = num_turns[non_padding_mask]
-        metrics.update(
-            {
-                "training/num_turns/mean": num_turns.mean(),
-                "training/num_turns/max": num_turns.max(),
-                "training/num_turns/min": num_turns.min(),
-            }
-        )
+        if num_turns_for_metrics.size > 0:
+            metrics.update(
+                {
+                    "training/num_turns/mean": num_turns_for_metrics.mean(),
+                    "training/num_turns/max": num_turns_for_metrics.max(),
+                    "training/num_turns/min": num_turns_for_metrics.min(),
+                }
+            )
+        else:
+            metrics.update(
+                {
+                    "training/num_turns/mean": float("nan"),
+                    "training/num_turns/max": float("nan"),
+                    "training/num_turns/min": float("nan"),
+                }
+            )
 
         # 4. per-request speculative-decoding aggregation (same metrics async PPO logs;
         # see compute_spec_decode_metrics in verl/trainer/ppo/trainer_utils.py).
@@ -1952,22 +2001,37 @@ class PPOTrainer(ABC):
         #     so the lag is a range: the freshest weights used give the lower bound
         #     (global_steps - max_global_steps) and the oldest weights the worst case
         #     (global_steps - min_global_steps). We log the lower bound as the primary metric.
-        trajectory_spans = max_global_steps - min_global_steps + 1
-        trajectory_staleness = (global_steps - 1) - max_global_steps
-        trajectory_staleness_worst = (global_steps - 1) - min_global_steps
-        metrics.update(
-            {
-                "training/off_policy/trajectory_spans/mean": trajectory_spans.mean(),
-                "training/off_policy/trajectory_spans/max": trajectory_spans.max(),
-                "training/off_policy/trajectory_spans/min": trajectory_spans.min(),
-                "training/off_policy/trajectory_staleness/mean": trajectory_staleness.mean(),
-                "training/off_policy/trajectory_staleness/max": trajectory_staleness.max(),
-                "training/off_policy/trajectory_staleness/min": trajectory_staleness.min(),
-                "training/off_policy/trajectory_staleness_worst/mean": trajectory_staleness_worst.mean(),
-                "training/off_policy/trajectory_staleness_worst/max": trajectory_staleness_worst.max(),
-                "training/off_policy/trajectory_staleness_worst/min": trajectory_staleness_worst.min(),
-            }
-        )
+        if min_global_steps.size > 0:
+            trajectory_spans = max_global_steps - min_global_steps + 1
+            trajectory_staleness = (global_steps - 1) - max_global_steps
+            trajectory_staleness_worst = (global_steps - 1) - min_global_steps
+            metrics.update(
+                {
+                    "training/off_policy/trajectory_spans/mean": trajectory_spans.mean(),
+                    "training/off_policy/trajectory_spans/max": trajectory_spans.max(),
+                    "training/off_policy/trajectory_spans/min": trajectory_spans.min(),
+                    "training/off_policy/trajectory_staleness/mean": trajectory_staleness.mean(),
+                    "training/off_policy/trajectory_staleness/max": trajectory_staleness.max(),
+                    "training/off_policy/trajectory_staleness/min": trajectory_staleness.min(),
+                    "training/off_policy/trajectory_staleness_worst/mean": trajectory_staleness_worst.mean(),
+                    "training/off_policy/trajectory_staleness_worst/max": trajectory_staleness_worst.max(),
+                    "training/off_policy/trajectory_staleness_worst/min": trajectory_staleness_worst.min(),
+                }
+            )
+        else:
+            metrics.update(
+                {
+                    "training/off_policy/trajectory_spans/mean": float("nan"),
+                    "training/off_policy/trajectory_spans/max": float("nan"),
+                    "training/off_policy/trajectory_spans/min": float("nan"),
+                    "training/off_policy/trajectory_staleness/mean": float("nan"),
+                    "training/off_policy/trajectory_staleness/max": float("nan"),
+                    "training/off_policy/trajectory_staleness/min": float("nan"),
+                    "training/off_policy/trajectory_staleness_worst/mean": float("nan"),
+                    "training/off_policy/trajectory_staleness_worst/max": float("nan"),
+                    "training/off_policy/trajectory_staleness_worst/min": float("nan"),
+                }
+            )
 
 
 TRAINER_REGISTRY: dict[str, type[PPOTrainer]] = {}
