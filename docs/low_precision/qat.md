@@ -285,6 +285,41 @@ SGLang uses the default CUDA Graph configuration):
 | Blackwell | vLLM | ❌ | NVFP4 MoE | FlashInfer TRT-LLM (MoE; BF16 Linear) | 0.00966 |
 | Blackwell | vLLM | ❌ | NVFP4 MoE + NVFP4 QAT | FlashInfer TRT-LLM (MoE; BF16 Linear) | 0.00766 |
 
+## Offline evaluation: direct FP32-to-quantized checkpoint export
+
+During RL training, `verl` streams FP32 master weights from the trainer directly into the rollout weight quantizer (`FP32 -> FP8/FP4`), whereas saving a BF16 `hf_model` and quantizing it later introduces `FP32 -> BF16 -> FP8/FP4` double rounding. Training checkpoints already store full FP32 master weights (`model_world_size_*_rank_*.pt` in FSDP/VeOmni; `optimizer/dist_ckpt` in Megatron), so saving a separate FP32 `hf_model` during training is unnecessary.
+
+Use `verl.model_merger` with `--quant-*` (or standalone `python -m verl.workers.qat.offline_export` on an existing FP32 HF checkpoint) to stream FP32 master weights directly through the same TileLang quantizers into a self-contained pre-quantized HuggingFace checkpoint without writing an intermediate FP32 HF directory:
+
+```bash
+# One-step FSDP/VeOmni FP32 shards -> pre-quantized vLLM HF checkpoint:
+python -m verl.model_merger merge \
+    --backend fsdp \
+    --local_dir checkpoints/exp/global_step_100/actor \
+    --target_dir /path/to/eval_fp8_hf \
+    --quant-linear FP8_BLOCK \
+    --quant-moe FP8_BLOCK \
+    --target-engine vllm
+
+# Or directly quantize an existing FP32 HuggingFace checkpoint:
+python -m verl.workers.qat.offline_export \
+    --model-path /path/to/merged_fp32_hf \
+    --target-dir /path/to/eval_fp8_hf \
+    --quant-linear FP8_BLOCK \
+    --quant-moe FP8_BLOCK \
+    --target-engine vllm
+```
+
+The exporter injects `quantization_config` into `config.json`, keeps unquantized pass-through layers (`lm_head`, embeddings, norms, MoE routers, and `--quant-ignore` patterns) in `--dtype` (`bfloat16` by default), and writes `verl_serve_config.json` with rollout-aligned launch arguments (such as `--worker-extension-cls verl.workers.rollout.vllm.utils.vllm_utils.vLLMColocateWorkerExtension`, `--linear-backend deep_gemm`, `--moe-backend deep_gemm`, and `VLLM_USE_DEEP_GEMM_E8M0=0` on Hopper `FP8_BLOCK`):
+
+```bash
+VLLM_USE_DEEP_GEMM_E8M0=0 vllm serve /path/to/eval_fp8_hf \
+    --dtype bfloat16 \
+    --worker-extension-cls verl.workers.rollout.vllm.utils.vllm_utils.vLLMColocateWorkerExtension \
+    --linear-backend deep_gemm \
+    --moe-backend deep_gemm
+```
+
 ## Limitations
 
 - SGLang MXFP8 and MXFP4 custom refit requires the default bucketed

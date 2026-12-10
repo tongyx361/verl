@@ -28,10 +28,13 @@ __all__ = [
     "SUPPORTED_SCHEMES",
     "build_compressed_tensors_config",
     "is_all_mxfp8_config",
+    "is_mxfp4_w4a16_config",
+    "is_mxfp4_w4a16_scheme",
     "is_nvfp4_per_token_config",
     "is_nvfp4_per_token_scheme",
     "nvfp4_per_token_module_matcher",
     "qat_modes_for_config",
+    "translate_mxfp8_to_sglang_fp8_config",
 ]
 
 # Match routed-expert module names independently of the model's MoE container
@@ -178,6 +181,99 @@ def is_all_mxfp8_config(ct_config: Mapping[str, Any]) -> bool:
     return all(_preset_of(scheme) == ("MXFP8", None) for scheme in _group_schemes(ct_config))
 
 
+_REGEX_IGNORE_TO_SGLANG: dict[str, str | tuple[str, ...]] = {
+    r"re:.*lm_head$": "lm_head",
+    r"re:.*embed_tokens$": "embed_tokens",
+    r"re:.*visual\..*": "visual",
+    r"re:^mtp\..*": "mtp",
+    r"re:.*mlp\.gate$": "mlp.gate",
+    r"re:.*shared_expert_gate$": "shared_expert_gate",
+    r"re:.*mlp\.experts\..*": "mlp.experts",
+    # Qwen3.5 stores these separately in HF/Megatron but SGLang fuses them.
+    r"re:.*linear_attn\.in_proj_[ab]$": ("in_proj_ba", "in_proj_b", "in_proj_a"),
+}
+
+
+def _translate_sglang_ignored_layers(ignored_layers: Iterable[str]) -> list[str]:
+    translated: list[str] = []
+    for ignored in ignored_layers:
+        if ignored.startswith("re:"):
+            native = _REGEX_IGNORE_TO_SGLANG.get(ignored)
+            if native is None:
+                raise ValueError(
+                    f"SGLang native MXFP8 does not support regex ignored layer {ignored!r}; "
+                    "use an exact module path or add an engine-name translation"
+                )
+            native_names = native if isinstance(native, tuple) else (native,)
+        else:
+            native_names = (ignored,)
+        for native_name in native_names:
+            if native_name not in translated:
+                translated.append(native_name)
+    return translated
+
+
+def translate_mxfp8_to_sglang_fp8_config(ct_config: Mapping[str, Any]) -> dict[str, Any]:
+    """Translate an all-MXFP8 compressed-tensors override to native SGLang ``quantization_config``."""
+    if not is_all_mxfp8_config(ct_config):
+        raise ValueError("SGLang native MXFP8 translation requires every config group to use MXFP8")
+    return {
+        "quant_method": "mxfp8",
+        "activation_scheme": "dynamic",
+        "weight_block_size": [1, 32],
+        "ignored_layers": _translate_sglang_ignored_layers(ct_config.get("ignore") or []),
+    }
+
+
+def _is_mxfp4_weight_args(args: Any) -> bool:
+    if args is None:
+        return False
+    get = args.get if isinstance(args, Mapping) else lambda key: getattr(args, key, None)
+    strategy, kind = get("strategy"), get("type")
+    group_size = get("group_size")
+    return (
+        getattr(strategy, "value", strategy) == "group"
+        and getattr(kind, "value", kind) == "float"
+        and get("num_bits") == 4
+        and (group_size is None or group_size == 32)
+        and not bool(get("dynamic"))
+    )
+
+
+def is_mxfp4_w4a16_scheme(
+    weights: Any,
+    input_activations: Any,
+    output_activations: Any = None,
+    *,
+    group_format: Optional[str] = None,
+) -> bool:
+    """Whether a config group is weight-only MXFP4 (4-bit float group weights, unquantized activations)."""
+    if input_activations is not None or output_activations is not None:
+        return False
+    return group_format == "mxfp4-pack-quantized" or _is_mxfp4_weight_args(weights)
+
+
+def is_mxfp4_w4a16_config(quantization_config: Any) -> bool:
+    """Whether a ``quantization_config`` (dict or HF config object) has a weight-only MXFP4 (W4A16) group."""
+    if hasattr(quantization_config, "to_dict"):
+        quantization_config = quantization_config.to_dict()
+    if not isinstance(quantization_config, Mapping) or quantization_config.get("quant_method") != "compressed-tensors":
+        return False
+    top_format = quantization_config.get("format")
+    groups = (quantization_config.get("config_groups") or {}).values()
+    if not groups:
+        return top_format == "mxfp4-pack-quantized"
+    return any(
+        is_mxfp4_w4a16_scheme(
+            group.get("weights"),
+            group.get("input_activations"),
+            group.get("output_activations"),
+            group_format=group.get("format") or top_format,
+        )
+        for group in groups
+    )
+
+
 def _is_nvfp4_args(args: Any) -> bool:
     if args is None:
         return False
@@ -257,7 +353,14 @@ def _load_config_file(config_file: str) -> dict[str, Any]:
     if config.get("quant_method") != "compressed-tensors" or not config.get("config_groups"):
         raise ValueError(f"{config_file} is not a compressed-tensors quantization_config with config_groups")
     for name, scheme in zip(config["config_groups"], _group_schemes(config), strict=True):
-        if _preset_of(scheme) is None:
+        group_raw = config["config_groups"][name]
+        group_fmt = group_raw.get("format") if isinstance(group_raw, Mapping) else None
+        if _preset_of(scheme) is None and not is_mxfp4_w4a16_scheme(
+            scheme.weights,
+            scheme.input_activations,
+            scheme.output_activations,
+            group_format=group_fmt or config.get("format"),
+        ):
             raise ValueError(
                 f"{config_file}: config group {name!r} does not match any supported scheme {sorted(SUPPORTED_SCHEMES)}"
             )
