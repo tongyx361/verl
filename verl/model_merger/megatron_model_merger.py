@@ -22,7 +22,6 @@ import torch
 import torch.distributed as dist
 from accelerate import init_empty_weights
 
-from verl.workers.engine.megatron.models.bridge import AutoBridge
 from verl.workers.engine.megatron.models.bridge_checkpoint import (
     build_conversion_model,
     build_conversion_optimizer,
@@ -66,6 +65,8 @@ class MegatronModelMerger(BaseModelMerger):
             inspect_optimizer_dist_checkpoint(config.local_dir) if self._reconstruct_fp32_master else None
         )
         self._checkpoint_loaded = False
+
+        from verl.workers.engine.megatron.models.bridge import AutoBridge
 
         initialize_conversion()
         self.rank = dist.get_rank()
