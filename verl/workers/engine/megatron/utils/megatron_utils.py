@@ -381,7 +381,6 @@ def make_megatron_module(
 
     # Extract TransformerConfig from the created model
     tf_config = get_model_config(model[0] if isinstance(model, list) else model)
-    install_moe_dispatcher_memory_cleanup()
     if isinstance(tf_config, MLATransformerConfig):
         # Apply MLA compatibility patches after model creation.
         from verl.workers.engine.megatron.patch.mcore_patch import apply_patch
@@ -464,26 +463,25 @@ _MOE_DISPATCHER_TRANSIENT_ATTRS = (
 )
 
 
-def _release_moe_comm_manager_transient_state(comm_manager: Any, *, in_combine_hook: bool) -> int:
-    """Release per-forward routing/permutation tensors retained on Megatron Flex MoE ``_comm_manager``.
+def _release_moe_comm_manager_transient_state(comm_manager: Any) -> int:
+    """Release per-forward routing/permutation tensors retained on Megatron Flex MoE ``_comm_manager`` on offload.
 
     In Megatron-Core 0.19.x, ``_DeepepManager.combine`` (and ``_HybridEPManager`` / ``_NCCLEPManager``)
     clears ``handle`` / ``dispatched_probs`` / ``dispatched_indices`` after ``combine``, but leaves
     ``token_probs``, ``token_indices``, ``dispatched_routing_map``, ``reversed_mapping_for_combine``,
-    ``pad_offsets``, and ``tokens_per_expert`` attached to ``self``. During ``te_checkpoint`` activation
+    ``pad_offsets``, and ``tokens_per_expert`` attached to ``self``. Under ``te_checkpoint`` activation
     recomputation (used whenever ``tf_config.fp8`` is enabled), ``token_probs`` carries a live
     ``CompiledFunctionBackward`` autograd graph edge back to each layer's recomputed ``detached_inputs[0]``
     and ``detached_inputs[0].grad`` (``2 x [S/CP, B, H]`` per layer = ``5-9 GiB`` on 48-layer 32K MoE),
-    pinning all layers' activations across backward and after model CPU offload.
+    pinning all layers' activations on GPU after model CPU offload unless cleared once streams synchronize.
+
+    NOTE: This cleanup MUST run only at step-end offload after ``synchronize()`` — never inside live
+    ``_DeepepManager.combine()``, where DeepEP's asynchronous ``comm_stream`` RDMA kernels still reference
+    ``topk_idx`` / ``topk_weights`` without ``record_stream``.
     """
     if comm_manager is None:
         return 0
     cfg = getattr(comm_manager, "config", None)
-    if in_combine_hook and cfg is not None and bool(getattr(cfg, "overlap_moe_expert_parallel_comm", False)):
-        # Under 1F1B EP overlap, two microbatches interleave setup_metadata/dispatch/combine on the
-        # same _comm_manager; defer full cleanup to offload_megatron_model_to_cpu at step end.
-        return 0
-
     cuda_graph_active = cfg is not None and getattr(cfg, "cuda_graph_impl", "none") not in (None, "none")
     cleared = 0
     if cuda_graph_active:
@@ -505,35 +503,6 @@ def _release_moe_comm_manager_transient_state(comm_manager: Any, *, in_combine_h
     return cleared
 
 
-def install_moe_dispatcher_memory_cleanup() -> int:
-    """Idempotently patch Megatron-Core Flex MoE communication managers to release transient tensors on ``combine``."""
-    try:
-        from megatron.core.transformer.moe import token_dispatcher as mcore_td
-    except ImportError:
-        return 0
-
-    patched_count = 0
-    for cls_name in ("_DeepepManager", "_HybridEPManager", "_NCCLEPManager"):
-        mgr_cls = getattr(mcore_td, cls_name, None)
-        orig_combine = getattr(mgr_cls, "combine", None) if mgr_cls is not None else None
-        if not callable(orig_combine) or getattr(orig_combine, "_verl_combine_cleanup_patched", False):
-            continue
-
-        def _make_wrapped_combine(fn):
-            def _wrapped_combine(self, *args, **kwargs):
-                out = fn(self, *args, **kwargs)
-                _release_moe_comm_manager_transient_state(self, in_combine_hook=True)
-                return out
-
-            _wrapped_combine._verl_combine_cleanup_patched = True  # type: ignore[attr-defined]
-            _wrapped_combine._verl_orig_combine = fn  # type: ignore[attr-defined]
-            return _wrapped_combine
-
-        mgr_cls.combine = _make_wrapped_combine(orig_combine)
-        patched_count += 1
-    return patched_count
-
-
 def _clear_moe_token_dispatcher_workspaces(model_chunk) -> int:
     """Clear per-batch routing and permutation tensors cached on non-``nn.Module`` MoE token dispatchers."""
     cleared = 0
@@ -544,10 +513,7 @@ def _clear_moe_token_dispatcher_workspaces(model_chunk) -> int:
             if dispatcher is None or id(dispatcher) in seen_dispatchers:
                 continue
             seen_dispatchers.add(id(dispatcher))
-            cleared += _release_moe_comm_manager_transient_state(
-                getattr(dispatcher, "_comm_manager", None),
-                in_combine_hook=False,
-            )
+            cleared += _release_moe_comm_manager_transient_state(getattr(dispatcher, "_comm_manager", None))
             cfg = getattr(dispatcher, "config", None)
             if cfg is not None and getattr(cfg, "cuda_graph_impl", "none") not in (None, "none"):
                 continue
@@ -675,6 +641,9 @@ def offload_megatron_model_to_cpu(models):
         cleared = _clear_te_fp8_weight_workspaces(model_chunk)
         if cleared:
             logger.debug("Cleared %d TE FP8 weight workspaces on offload", cleared)
+    if is_device_available and get_torch_device().device_count() > 0:
+        get_torch_device().synchronize()
+    for model_chunk in models:
         cleared_moe = _clear_moe_token_dispatcher_workspaces(model_chunk)
         if cleared_moe:
             logger.debug("Cleared %d MoE token dispatcher transient tensors on offload", cleared_moe)

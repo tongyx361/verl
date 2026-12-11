@@ -840,17 +840,13 @@ def test_step_megatron_optimizer_if_finite_and_engine_skip_protection():
     assert stub_engine._fp32_overlay_hf_path is None
 
 
-def test_moe_dispatcher_memory_cleanup_releases_recompute_autograd_edges_and_offload_workspaces(monkeypatch):
+def test_moe_dispatcher_offload_cleanup_releases_recompute_autograd_edges_and_workspaces():
     import gc
-    import sys
     import weakref
 
     import torch
 
-    from verl.workers.engine.megatron.utils.megatron_utils import (
-        _clear_moe_token_dispatcher_workspaces,
-        install_moe_dispatcher_memory_cleanup,
-    )
+    from verl.workers.engine.megatron.utils.megatron_utils import _clear_moe_token_dispatcher_workspaces
 
     class FakeDeepepManager:
         def __init__(self, config):
@@ -866,21 +862,16 @@ def test_moe_dispatcher_memory_cleanup_releases_recompute_autograd_edges_and_off
             self.dispatched_indices = None
             self.handle = None
 
-        def combine(self, hidden_states):
-            self.handle = None
-            self.dispatched_indices = None
-            self.dispatched_probs = None
-            return hidden_states
-
-    fake_td_mod = SimpleNamespace(_DeepepManager=FakeDeepepManager)
-    monkeypatch.setitem(sys.modules, "megatron.core.transformer.moe.token_dispatcher", fake_td_mod)
-    import megatron.core.transformer.moe as mcore_moe_pkg
-
-    monkeypatch.setattr(mcore_moe_pkg, "token_dispatcher", fake_td_mod, raising=False)
-
-    assert install_moe_dispatcher_memory_cleanup() == 1
-    # Idempotent on repeated invocation
-    assert install_moe_dispatcher_memory_cleanup() == 0
+    class FakeMoELayer(torch.nn.Module):
+        def __init__(self, comm_mgr):
+            super().__init__()
+            # Non-nn.Module dispatcher object, matching Megatron's MoEFlexTokenDispatcher
+            self.token_dispatcher = SimpleNamespace(
+                config=comm_mgr.config,
+                _comm_manager=comm_mgr,
+                hidden_shape=(32, 1, 16),
+                probs=torch.ones(32, 2),
+            )
 
     def _populate_recompute_graph(mgr: FakeDeepepManager):
         detached_input = torch.randn(32, 1, 16, dtype=torch.bfloat16, requires_grad=True)
@@ -894,57 +885,33 @@ def test_moe_dispatcher_memory_cleanup_releases_recompute_autograd_edges_and_off
         mgr.pad_offsets = torch.zeros((2,), dtype=torch.int64)
         return weakref.ref(detached_input)
 
-    # 1. Standard non-overlapped training: combine() immediately frees token_probs and severs C++ AccumulateGrad ref.
-    cfg_std = SimpleNamespace(cuda_graph_impl="none", overlap_moe_expert_parallel_comm=False)
+    # 1. Standard training offload: _clear_moe_token_dispatcher_workspaces frees token_probs and severs AccumulateGrad.
+    cfg_std = SimpleNamespace(cuda_graph_impl="none")
     mgr_std = FakeDeepepManager(cfg_std)
     wref_std = _populate_recompute_graph(mgr_std)
     gc.collect()
     assert wref_std() is not None  # Pinned alive by mgr_std.token_probs.grad_fn -> AccumulateGrad!
 
-    mgr_std.combine(torch.zeros(32, 16))
+    wrapper_std = torch.nn.Sequential(FakeMoELayer(mgr_std))
+    cleared_std = _clear_moe_token_dispatcher_workspaces(wrapper_std)
     gc.collect()
+    assert cleared_std > 0
     assert mgr_std.token_probs is None
     assert mgr_std.token_indices is None
     assert mgr_std.tokens_per_expert is None
     assert mgr_std.dispatched_routing_map is None
     assert mgr_std.reversed_mapping_for_combine is None
     assert mgr_std.pad_offsets is None
-    assert wref_std() is None  # Recomputed leaf activation + .grad immediately freed!
+    assert wrapper_std[0].token_dispatcher.probs is None
+    assert wref_std() is None  # Recomputed leaf activation + .grad immediately freed on offload!
 
-    # 2. 1F1B EP overlap: combine() defers cleanup while microbatches interleave; offload workspace cleanup frees all.
-    cfg_overlap = SimpleNamespace(cuda_graph_impl="none", overlap_moe_expert_parallel_comm=True)
-    mgr_overlap = FakeDeepepManager(cfg_overlap)
-    wref_overlap = _populate_recompute_graph(mgr_overlap)
-    mgr_overlap.combine(torch.zeros(32, 16))
-    gc.collect()
-    assert mgr_overlap.token_probs is not None
-    assert wref_overlap() is not None
-
-    class FakeMoELayer(torch.nn.Module):
-        def __init__(self, comm_mgr):
-            super().__init__()
-            # Non-nn.Module dispatcher object, matching Megatron's MoEFlexTokenDispatcher
-            self.token_dispatcher = SimpleNamespace(
-                config=comm_mgr.config,
-                _comm_manager=comm_mgr,
-                hidden_shape=(32, 1, 16),
-                probs=torch.ones(32, 2),
-            )
-
-    wrapper = torch.nn.Sequential(FakeMoELayer(mgr_overlap))
-    cleared = _clear_moe_token_dispatcher_workspaces(wrapper)
-    gc.collect()
-    assert cleared > 0
-    assert mgr_overlap.token_probs is None
-    assert wrapper[0].token_dispatcher.probs is None
-    assert wref_overlap() is None
-
-    # 3. CUDA graph mode: preserves static token_probs buffer pointer while detaching autograd graph edge.
-    cfg_cg = SimpleNamespace(cuda_graph_impl="local", overlap_moe_expert_parallel_comm=False)
+    # 2. CUDA graph mode: preserves static token_probs buffer pointer while detaching autograd graph edge.
+    cfg_cg = SimpleNamespace(cuda_graph_impl="local")
     mgr_cg = FakeDeepepManager(cfg_cg)
     wref_cg = _populate_recompute_graph(mgr_cg)
     orig_ptr = mgr_cg.token_probs.data_ptr()
-    mgr_cg.combine(torch.zeros(32, 16))
+    wrapper_cg = torch.nn.Sequential(FakeMoELayer(mgr_cg))
+    assert _clear_moe_token_dispatcher_workspaces(wrapper_cg) == 1
     gc.collect()
     assert mgr_cg.token_probs is not None
     assert mgr_cg.token_probs.grad_fn is None
