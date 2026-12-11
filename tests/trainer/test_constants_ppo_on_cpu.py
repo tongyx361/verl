@@ -111,7 +111,7 @@ def test_batch_invariant_requested_by_any_fsdp_engine():
     assert batch_invariant_requested(_trainer_config(None, None, {})) is False
 
 
-def test_megatron_tp1_cp_uses_multi_queue_and_batched_cp_p2p():
+def test_megatron_hopper_uses_single_queue_without_forced_batched_cp_p2p():
     cfg_tp1_cp4 = OmegaConf.create(
         {
             "actor_rollout_ref": {
@@ -149,7 +149,7 @@ def test_megatron_tp1_cp_uses_multi_queue_and_batched_cp_p2p():
         env_tp1 = get_ppo_ray_runtime_env(cfg_tp1_cp4)["env_vars"]
         env_tp4 = get_ppo_ray_runtime_env(cfg_tp4_cp2)["env_vars"]
 
-    assert env_tp1["CUDA_DEVICE_MAX_CONNECTIONS"] == "8"
-    assert env_tp1["NVTE_BATCH_MHA_P2P_COMM"] == "1"
+    assert env_tp1["CUDA_DEVICE_MAX_CONNECTIONS"] == "1"
+    assert "NVTE_BATCH_MHA_P2P_COMM" not in env_tp1
     assert env_tp4["CUDA_DEVICE_MAX_CONNECTIONS"] == "1"
-    assert env_tp4["NVTE_BATCH_MHA_P2P_COMM"] == "1"
+    assert "NVTE_BATCH_MHA_P2P_COMM" not in env_tp4

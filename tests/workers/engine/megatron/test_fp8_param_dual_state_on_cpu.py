@@ -204,8 +204,12 @@ def test_score_centering_recipe_actor_fp8_mode_cli(tmp_path: Path, fp8_mode: str
     args = set(out_file.read_text(encoding="utf-8").splitlines())
     for tok in expected_tokens:
         assert tok in args
+    assert not any("moe_router_padding_for_quantization=True" in a for a in args)
     if fp8_mode == "none":
         assert not any(".fp8=" in a or ".fp8_param" in a for a in args)
+        assert "++actor_rollout_ref.actor.megatron.override_ddp_config.overlap_grad_reduce=True" in args
+    else:
+        assert "++actor_rollout_ref.actor.megatron.override_ddp_config.overlap_grad_reduce=False" in args
 
 
 def test_ensure_detached_fp8_main_param_shards_lifecycle(monkeypatch):
@@ -325,6 +329,12 @@ def test_ensure_fp8_param_precision_defaults_and_moe_contract():
             {"fp8": "hybrid", "fp8_recipe": "blockwise", "fp8_param_moe_only": True},
             dense_hf,
         )
+
+    valid_moe_cfg: dict[str, object] = {"fp8": "e4m3", "fp8_recipe": "blockwise", "fp8_param_moe_only": True}
+    assert apply_fp8_param_moe_only_overrides(valid_moe_cfg, moe_hf) is True
+    assert valid_moe_cfg["fp8_param"] is False
+    assert "moe_router_padding_for_quantization" not in valid_moe_cfg
+    assert "quant_recipe" in valid_moe_cfg
 
 
 def test_is_routed_expert_module_matching():

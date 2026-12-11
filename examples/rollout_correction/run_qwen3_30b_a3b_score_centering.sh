@@ -187,14 +187,7 @@ case "${TRAIN_BACKEND}" in
         if [ "${ACTOR_TP}" -le 1 ]; then
             ACTOR_SP_FLAG=False
         fi
-        if [ "${ACTOR_TP}" -le 1 ] && [ "${ACTOR_ETP}" -le 1 ] && { [ "${ACTOR_CP}" -gt 1 ] || [ "${ACTOR_EP}" -gt 1 ]; }; then
-            export CUDA_DEVICE_MAX_CONNECTIONS=${CUDA_DEVICE_MAX_CONNECTIONS:-8}
-        else
-            export CUDA_DEVICE_MAX_CONNECTIONS=${CUDA_DEVICE_MAX_CONNECTIONS:-1}
-        fi
-        if [ "${ACTOR_CP}" -gt 1 ]; then
-            export NVTE_BATCH_MHA_P2P_COMM=${NVTE_BATCH_MHA_P2P_COMM:-1}
-        fi
+        export CUDA_DEVICE_MAX_CONNECTIONS=${CUDA_DEVICE_MAX_CONNECTIONS:-1}
         ACTOR_MOE_DISPATCHER=${ACTOR_MOE_DISPATCHER:-flex}
         ACTOR_MOE_FLEX_BACKEND=${ACTOR_MOE_FLEX_BACKEND:-deepep}
         ACTOR_USE_DIST_CKPT=${ACTOR_USE_DIST_CKPT:-False}
@@ -228,7 +221,6 @@ case "${TRAIN_BACKEND}" in
                     ++${TF}.fp8=e4m3
                     ++${TF}.fp8_recipe=blockwise
                     ++${TF}.fp8_param=True
-                    ++${TF}.moe_router_padding_for_quantization=True
                     ++${DDP}.fp8_param_gather=True
                 )
                 ;;
@@ -238,7 +230,6 @@ case "${TRAIN_BACKEND}" in
                     ++${TF}.fp8=e4m3
                     ++${TF}.fp8_recipe=blockwise
                     ++${TF}.fp8_param=False
-                    ++${TF}.moe_router_padding_for_quantization=True
                 )
                 ;;
             *)
@@ -249,14 +240,13 @@ case "${TRAIN_BACKEND}" in
         if [ -n "${ACTOR_EXPORT_FP32_MASTER_WEIGHTS}" ]; then
             FP8_ARGS+=(actor_rollout_ref.actor.megatron.export_fp32_master_weights=${ACTOR_EXPORT_FP32_MASTER_WEIGHTS})
         fi
-        # Under Hopper FP8 + DeepEP (flex/deepep), fast FP8 MoE backward keeps both
-        # 64-CTA DATA_PARALLEL_GROUP_WITH_CP and 64-CTA EXPERT_DATA_PARALLEL_GROUP
-        # async overlap_grad_reduce kernels resident simultaneously with 20-SM DeepEP
-        # persistent NVLink barrier kernels (64 + 64 + 20 = 148 > 132 H100 SMs), causing
-        # SM-residency starvation ("DeepEP timeout check failed"). Synchronous post-backward
-        # grad reduce (overlap_grad_reduce=False) is bit-for-bit identical and serializes
-        # DP/EDP collectives cleanly after DeepEP completes.
-        if [ "${ACTOR_FP8_MODE}" != "none" ] && [ "${ACTOR_MOE_DISPATCHER}" = "flex" ] && [ "${ACTOR_MOE_FLEX_BACKEND}" = "deepep" ]; then
+        # Under CUDA_DEVICE_MAX_CONNECTIONS=1 (required by Hopper CP>=4 ring P2P to serialize
+        # TE AttnFuncWithCPAndKVP2P's alternating flash_attn_streams), mixed FP8/BF16 parameter
+        # buffers can otherwise fire async mid-backward DATA_PARALLEL_GROUP_WITH_CP grad-reduce
+        # collectives between CP ring P2P steps (or contend with DeepEP persistent barrier SMs).
+        # Synchronous post-backward grad reduce (overlap_grad_reduce=False) is bit-for-bit identical
+        # and serializes DP/EDP collectives cleanly after backward completes.
+        if [ "${ACTOR_FP8_MODE}" != "none" ]; then
             ACTOR_OVERLAP_GRAD_REDUCE=${ACTOR_OVERLAP_GRAD_REDUCE:-False}
             ACTOR_HIGH_PRIORITY_A2A_STREAM=${ACTOR_HIGH_PRIORITY_A2A_STREAM:-False}
         else

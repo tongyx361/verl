@@ -367,13 +367,11 @@ def apply_fp8_param_moe_only_overrides(
     fp8_recipe = str(override_transformer_config.get("fp8_recipe", "blockwise") or "blockwise")
     # Keep global fp8_param=False on TransformerConfig so dense attention TELinear / LayerNormLinear
     # allocate standard BF16 Parameters, while maybe_moe_only_fp8_param_init enters fp8_model_init
-    # selectively for routed-expert modules.
+    # selectively for routed-expert modules. Leave moe_router_padding_for_quantization=False by default
+    # so TEGroupedMLP uses native exact-zero Fp8Padding instead of _pad_routing_map (which skips
+    # Fp8Padding and asserts in cuBLASLt when num_input_tokens < target_tokens_per_expert, and otherwise
+    # pollutes 128x1 WGRAD activation block scales with unrelated non-zero tokens).
     override_transformer_config["fp8_param"] = False
-    if (
-        "moe_router_padding_for_quantization" not in override_transformer_config
-        and "moe_router_padding_for_fp8" not in override_transformer_config
-    ):
-        override_transformer_config["moe_router_padding_for_quantization"] = True
     raw_recipe_dict = build_moe_only_fp8_quant_recipe_config(
         fp8_format=str(fp8_mode),
         fp8_recipe=fp8_recipe,

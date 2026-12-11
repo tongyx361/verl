@@ -443,8 +443,6 @@ def build_conversion_model(
         overrides["fp8"] = fp8
         overrides["fp8_recipe"] = fp8_recipe or "blockwise"
         overrides["fp8_param"] = bool(fp8_param and not fp8_param_moe_only)
-        if hasattr(provider, "moe_router_padding_for_quantization"):
-            overrides["moe_router_padding_for_quantization"] = True
         if quant_recipe is not None:
             from megatron.core.quantization.quant_config import RecipeConfig
 
