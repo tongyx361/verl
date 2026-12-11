@@ -208,9 +208,17 @@ def test_score_centering_recipe_actor_fp8_mode_cli(tmp_path: Path, fp8_mode: str
     if fp8_mode == "none":
         assert not any(".fp8=" in a or ".fp8_param" in a or ".cp_comm_type=" in a for a in args)
         assert "++actor_rollout_ref.actor.megatron.override_ddp_config.overlap_grad_reduce=True" in args
+        assert "++actor_rollout_ref.actor.megatron.override_transformer_config.moe_token_dispatcher_type=flex" in args
+        assert (
+            "++actor_rollout_ref.actor.megatron.override_transformer_config.moe_flex_dispatcher_backend=deepep" in args
+        )
     else:
         assert "++actor_rollout_ref.actor.megatron.override_ddp_config.overlap_grad_reduce=False" in args
         assert "++actor_rollout_ref.actor.megatron.override_transformer_config.cp_comm_type=a2a" in args
+        assert (
+            "++actor_rollout_ref.actor.megatron.override_transformer_config.moe_token_dispatcher_type=alltoall" in args
+        )
+        assert not any(".moe_flex_dispatcher_backend=" in a for a in args)
 
 
 def test_ensure_detached_fp8_main_param_shards_lifecycle(monkeypatch):
@@ -581,6 +589,8 @@ def test_attest_fp8_param_dual_state_runtime_enforces_exemptions(monkeypatch):
         fp8_multi_head_attention=False,
         num_moe_experts=2,
         moe_router_dtype="fp32",
+        moe_token_dispatcher_type="alltoall",
+        cp_comm_type="a2a",
         num_layers=2,
     )
     hf_cfg = SimpleNamespace(num_hidden_layers=2, num_experts=2)
@@ -605,6 +615,8 @@ def test_attest_fp8_param_dual_state_runtime_enforces_exemptions(monkeypatch):
     assert summary["exempt_param_counts_per_rank"]["attention"] == 2
     assert summary["exempt_param_counts_per_rank"]["carved_bf16_layer"] == 4
     assert summary["moe_router_dtype"] == "fp32"
+    assert summary["moe_token_dispatcher_type"] == "alltoall"
+    assert summary["cp_comm_type"] == "a2a"
     assert summary["grad_reduce_in_fp32"] is True
     assert summary["direct_fp32_to_fp8_cast"] is True
 

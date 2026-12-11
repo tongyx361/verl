@@ -188,8 +188,6 @@ case "${TRAIN_BACKEND}" in
             ACTOR_SP_FLAG=False
         fi
         export CUDA_DEVICE_MAX_CONNECTIONS=${CUDA_DEVICE_MAX_CONNECTIONS:-1}
-        ACTOR_MOE_DISPATCHER=${ACTOR_MOE_DISPATCHER:-flex}
-        ACTOR_MOE_FLEX_BACKEND=${ACTOR_MOE_FLEX_BACKEND:-deepep}
         ACTOR_USE_DIST_CKPT=${ACTOR_USE_DIST_CKPT:-False}
         # Optional Native FP8 Dual-State actor training mode (default: none = BF16 working weights):
         #   - none               : Standard BF16 working weights + FP32 master weights
@@ -240,22 +238,35 @@ case "${TRAIN_BACKEND}" in
         if [ -n "${ACTOR_EXPORT_FP32_MASTER_WEIGHTS}" ]; then
             FP8_ARGS+=(actor_rollout_ref.actor.megatron.export_fp32_master_weights=${ACTOR_EXPORT_FP32_MASTER_WEIGHTS})
         fi
-        # Under FP8 + CP>1 + DeepEP (e.g. TP=1, CP=4, EP=8 where two CP=4 groups share an EP=8 node),
-        # TE's default cp_comm_type=p2p (AttnFuncWithCPAndKVP2P) launches unbatched 2-rank lazy P2P
-        # isend/irecv across two alternating CUDA streams ([current_stream, cp_stream]), which can
-        # deadlock against DeepEP's intranode NVLink barriers during te_checkpoint recompute+backward.
-        # Qwen3-30B-A3B has 32 Q heads and 4 KV heads (divisible by TP*CP=4), so cp_comm_type=a2a
-        # (AttnFuncWithCPAndQKVOA2A, Ulysses single-stream all_to_all_single) eliminates all dual-stream
-        # P2P sub-communicators while matching CP=1 causal FlashAttention bit-for-bit (0.0 logprob diff).
+        # Under FP8 + te_checkpoint + CP>1 + EP>1 (e.g. TP=1, CP=4, EP=8 where two CP=4 groups share an
+        # EP=8 node under CUDA_DEVICE_MAX_CONNECTIONS=1):
+        #   1) TE's default cp_comm_type=p2p (AttnFuncWithCPAndKVP2P) launches unbatched 2-rank lazy P2P
+        #      isend/irecv across alternating CUDA streams ([current_stream, cp_stream]), whereas
+        #      cp_comm_type=a2a (AttnFuncWithCPAndQKVOA2A, Ulysses single-stream all_to_all_single; valid
+        #      because Qwen3-30B-A3B has 32 Q / 4 KV heads divisible by TP*CP=4) eliminates dual-stream P2P
+        #      sub-communicators and matches CP=1 causal FlashAttention bit-for-bit (0.0 logprob diff).
+        #   2) MoEFlexTokenDispatcher (deepep) launches persistent 20-SM intranode barrier_block<8> spin-wait
+        #      kernels (100s hardware trap timeout) on deep_ep::Buffer's private comm_stream with async_finish
+        #      and @jit_fuser guards on dispatch_preprocess, which times out under FP8 te_checkpoint + CP=4.
+        #      Defaulting FP8 modes to MoEAlltoAllTokenDispatcher (moe_token_dispatcher_type=alltoall,
+        #      matching MegatronEngine and verl's other low-precision MoE recipes) keeps 100% of CP and EP
+        #      collectives on standard single-stream NCCL all_to_all_single.
         if [ "${ACTOR_FP8_MODE}" != "none" ]; then
+            ACTOR_MOE_DISPATCHER=${ACTOR_MOE_DISPATCHER:-alltoall}
             ACTOR_OVERLAP_GRAD_REDUCE=${ACTOR_OVERLAP_GRAD_REDUCE:-False}
             ACTOR_HIGH_PRIORITY_A2A_STREAM=${ACTOR_HIGH_PRIORITY_A2A_STREAM:-False}
             if [ "${ACTOR_CP}" -gt 1 ]; then
                 ACTOR_CP_COMM_TYPE=${ACTOR_CP_COMM_TYPE:-a2a}
             fi
         else
+            ACTOR_MOE_DISPATCHER=${ACTOR_MOE_DISPATCHER:-flex}
             ACTOR_OVERLAP_GRAD_REDUCE=${ACTOR_OVERLAP_GRAD_REDUCE:-True}
             ACTOR_HIGH_PRIORITY_A2A_STREAM=${ACTOR_HIGH_PRIORITY_A2A_STREAM:-True}
+        fi
+        MOE_DISPATCHER_ARGS=(++${TF}.moe_token_dispatcher_type=${ACTOR_MOE_DISPATCHER})
+        if [ "${ACTOR_MOE_DISPATCHER}" = "flex" ]; then
+            ACTOR_MOE_FLEX_BACKEND=${ACTOR_MOE_FLEX_BACKEND:-deepep}
+            MOE_DISPATCHER_ARGS+=(++${TF}.moe_flex_dispatcher_backend=${ACTOR_MOE_FLEX_BACKEND})
         fi
         if [ -n "${ACTOR_CP_COMM_TYPE:-}" ]; then
             FP8_ARGS+=(++${TF}.cp_comm_type=${ACTOR_CP_COMM_TYPE})
@@ -280,8 +291,7 @@ case "${TRAIN_BACKEND}" in
             ++${TF}.moe_grouped_gemm=True
             ++${TF}.moe_permute_fusion=True
             ++${TF}.moe_router_dtype=fp32
-            ++${TF}.moe_token_dispatcher_type=${ACTOR_MOE_DISPATCHER}
-            ++${TF}.moe_flex_dispatcher_backend=${ACTOR_MOE_FLEX_BACKEND}
+            "${MOE_DISPATCHER_ARGS[@]}"
             ++${TF}.high_priority_a2a_comm_stream=${ACTOR_HIGH_PRIORITY_A2A_STREAM}
             ++${TF}.apply_rope_fusion=True
             ++${TF}.masked_softmax_fusion=True

@@ -455,6 +455,8 @@ _MOE_DISPATCHER_TRANSIENT_ATTRS = (
     "local_map",
     "reversed_local_input_permutation_mapping",
     "global_input_tokens_local_experts_indices",
+    "num_global_tokens_per_local_expert",
+    "num_out_tokens",
     "hidden_shape",
     "hidden_shape_before_permute",
     "input_splits",

@@ -269,6 +269,20 @@ def ensure_fp8_param_precision_defaults(
     ):
         override_transformer_config["cp_comm_type"] = "a2a"
 
+    if (
+        has_moe
+        and int(context_parallel_size) > 1
+        and str(override_transformer_config.get("moe_token_dispatcher_type", "") or "").lower() == "flex"
+        and str(override_transformer_config.get("moe_flex_dispatcher_backend", "") or "").lower() == "deepep"
+    ):
+        logger.warning(
+            "FP8 MoE with context_parallel_size=%d is configured with moe_token_dispatcher_type='flex' "
+            "(moe_flex_dispatcher_backend='deepep'). DeepEP's asynchronous comm_stream barrier_block spin-wait "
+            "can time out under FP8 te_checkpoint activation recomputation when multiple CP groups share an EP "
+            "node; prefer moe_token_dispatcher_type='alltoall'.",
+            int(context_parallel_size),
+        )
+
     if not fp8_param_dual_state_enabled(override_transformer_config):
         return
 
@@ -769,6 +783,7 @@ def attest_fp8_param_dual_state_runtime(
         "exempt_param_counts_per_rank": exempt_counts,
         "carved_bf16_layers": sorted(carved),
         "cp_comm_type": getattr(tf_config, "cp_comm_type", None),
+        "moe_token_dispatcher_type": getattr(tf_config, "moe_token_dispatcher_type", None),
         "moe_router_dtype": router_dtype,
         "attention_softmax_in_fp32": bool(getattr(tf_config, "attention_softmax_in_fp32", False)),
         "fp8_dot_product_attention": bool(getattr(tf_config, "fp8_dot_product_attention", False)),
