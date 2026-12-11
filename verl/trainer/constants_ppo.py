@@ -63,6 +63,53 @@ def _uses_megatron(config) -> bool:
     return False
 
 
+def _megatron_cuda_max_connections(config) -> str:
+    """Select ``CUDA_DEVICE_MAX_CONNECTIONS`` for Megatron trainable roles.
+
+    ``CUDA_DEVICE_MAX_CONNECTIONS=1`` is only beneficial when tensor model parallelism
+    (``TP > 1`` / ``ETP > 1``) overlaps TP sequence-parallel collectives with GEMMs.
+    When ``TP == 1`` and ``CP > 1`` or ``EP > 1``, forcing a single GPU hardware queue
+    serializes independent NCCL streams (``DATA_PARALLEL_GROUP_WITH_CP`` async
+    ``overlap_grad_reduce``, ``CONTEXT_PARALLEL_GROUP`` ring P2P, and ``EP`` all-to-all)
+    onto one work queue and can deadlock if two streams unblock in opposite order on one rank.
+    """
+    if config is None:
+        return "1"
+    from omegaconf import OmegaConf
+
+    has_tp = False
+    has_cp_or_ep = False
+    for role in ("actor_rollout_ref.actor", "critic"):
+        if OmegaConf.select(config, f"{role}.strategy", default=None) != "megatron":
+            continue
+        tp = int(OmegaConf.select(config, f"{role}.megatron.tensor_model_parallel_size", default=1) or 1)
+        etp = int(OmegaConf.select(config, f"{role}.megatron.expert_tensor_parallel_size", default=1) or 1)
+        cp = int(OmegaConf.select(config, f"{role}.megatron.context_parallel_size", default=1) or 1)
+        ep = int(OmegaConf.select(config, f"{role}.megatron.expert_model_parallel_size", default=1) or 1)
+        if tp > 1 or etp > 1:
+            has_tp = True
+        if cp > 1 or ep > 1:
+            has_cp_or_ep = True
+    if not has_tp and has_cp_or_ep:
+        return "8"
+    return "1"
+
+
+def _megatron_uses_context_parallel(config) -> bool:
+    """Return True if any Megatron trainable role configures ``context_parallel_size > 1``."""
+    if config is None:
+        return False
+    from omegaconf import OmegaConf
+
+    for role in ("actor_rollout_ref.actor", "critic"):
+        if OmegaConf.select(config, f"{role}.strategy", default=None) != "megatron":
+            continue
+        cp = int(OmegaConf.select(config, f"{role}.megatron.context_parallel_size", default=1) or 1)
+        if cp > 1:
+            return True
+    return False
+
+
 def _uses_megatron_fp8_blockwise(config) -> bool:
     """Return True if any Megatron trainable role configures blockwise FP8."""
     if config is None:
@@ -181,9 +228,12 @@ def get_ppo_ray_runtime_env(config=None):
         "env_vars": PPO_RAY_RUNTIME_ENV["env_vars"].copy(),
         **({"working_dir": None} if working_dir is None else {}),
     }
-    # Only Megatron on Hopper/Ampere needs CUDA_DEVICE_MAX_CONNECTIONS=1.
+    # Megatron on Hopper/Ampere uses CUDA_DEVICE_MAX_CONNECTIONS=1 only when TP/ETP > 1;
+    # pure CP/EP (TP=1) uses 8 hardware queues to avoid multi-PG single-queue deadlocks.
     if _is_hopper_or_ampere and _uses_megatron(config):
-        runtime_env["env_vars"]["CUDA_DEVICE_MAX_CONNECTIONS"] = "1"
+        runtime_env["env_vars"]["CUDA_DEVICE_MAX_CONNECTIONS"] = _megatron_cuda_max_connections(config)
+        if _megatron_uses_context_parallel(config):
+            runtime_env["env_vars"]["NVTE_BATCH_MHA_P2P_COMM"] = "1"
     # Hopper (SM90) blockwise FP8 must evaluate NVTE_FP8_BLOCK_SCALING_FP32_SCALES=1 before
     # Ray workers import transformer_engine so Float8BlockScaling defaults to continuous FP32 scales.
     if (_major or 0) == 9 and _uses_megatron(config) and _uses_megatron_fp8_blockwise(config):
@@ -219,6 +269,9 @@ def get_ppo_ray_runtime_env(config=None):
         "FLASH_ATTENTION_DETERMINISTIC",
         "NCCL_DETERMINISTIC",
         "NCCL_ALGO",
+        "CUDA_DEVICE_MAX_CONNECTIONS",
+        "CUDA_MODULE_LOADING",
+        "NVTE_BATCH_MHA_P2P_COMM",
         "NVTE_FP8_BLOCK_SCALING_FP32_SCALES",
         *BATCH_INVARIANT_ENV,
     ):

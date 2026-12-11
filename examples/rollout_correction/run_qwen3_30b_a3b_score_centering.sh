@@ -178,7 +178,6 @@ esac
 
 case "${TRAIN_BACKEND}" in
     megatron)
-        export CUDA_DEVICE_MAX_CONNECTIONS=1
         ACTOR_TP=${ACTOR_TP:-1}
         ACTOR_PP=${ACTOR_PP:-1}
         ACTOR_CP=${ACTOR_CP:-4}
@@ -187,6 +186,14 @@ case "${TRAIN_BACKEND}" in
         ACTOR_SP_FLAG=True
         if [ "${ACTOR_TP}" -le 1 ]; then
             ACTOR_SP_FLAG=False
+        fi
+        if [ "${ACTOR_TP}" -le 1 ] && [ "${ACTOR_ETP}" -le 1 ] && { [ "${ACTOR_CP}" -gt 1 ] || [ "${ACTOR_EP}" -gt 1 ]; }; then
+            export CUDA_DEVICE_MAX_CONNECTIONS=${CUDA_DEVICE_MAX_CONNECTIONS:-8}
+        else
+            export CUDA_DEVICE_MAX_CONNECTIONS=${CUDA_DEVICE_MAX_CONNECTIONS:-1}
+        fi
+        if [ "${ACTOR_CP}" -gt 1 ]; then
+            export NVTE_BATCH_MHA_P2P_COMM=${NVTE_BATCH_MHA_P2P_COMM:-1}
         fi
         ACTOR_MOE_DISPATCHER=${ACTOR_MOE_DISPATCHER:-flex}
         ACTOR_MOE_FLEX_BACKEND=${ACTOR_MOE_FLEX_BACKEND:-deepep}

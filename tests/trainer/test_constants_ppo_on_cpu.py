@@ -109,3 +109,47 @@ def test_batch_invariant_requested_by_any_fsdp_engine():
     assert batch_invariant_requested(_trainer_config(off, on, off)) is True
     assert batch_invariant_requested(_trainer_config(off, off, on)) is True
     assert batch_invariant_requested(_trainer_config(None, None, {})) is False
+
+
+def test_megatron_tp1_cp_uses_multi_queue_and_batched_cp_p2p():
+    cfg_tp1_cp4 = OmegaConf.create(
+        {
+            "actor_rollout_ref": {
+                "actor": {
+                    "strategy": "megatron",
+                    "megatron": {
+                        "tensor_model_parallel_size": 1,
+                        "expert_tensor_parallel_size": 1,
+                        "context_parallel_size": 4,
+                        "expert_model_parallel_size": 8,
+                    },
+                }
+            }
+        }
+    )
+    cfg_tp4_cp2 = OmegaConf.create(
+        {
+            "actor_rollout_ref": {
+                "actor": {
+                    "strategy": "megatron",
+                    "megatron": {
+                        "tensor_model_parallel_size": 4,
+                        "expert_tensor_parallel_size": 1,
+                        "context_parallel_size": 2,
+                        "expert_model_parallel_size": 8,
+                    },
+                }
+            }
+        }
+    )
+    with (
+        patch.dict(os.environ, {}, clear=True),
+        patch("verl.trainer.constants_ppo._is_hopper_or_ampere", True),
+    ):
+        env_tp1 = get_ppo_ray_runtime_env(cfg_tp1_cp4)["env_vars"]
+        env_tp4 = get_ppo_ray_runtime_env(cfg_tp4_cp2)["env_vars"]
+
+    assert env_tp1["CUDA_DEVICE_MAX_CONNECTIONS"] == "8"
+    assert env_tp1["NVTE_BATCH_MHA_P2P_COMM"] == "1"
+    assert env_tp4["CUDA_DEVICE_MAX_CONNECTIONS"] == "1"
+    assert env_tp4["NVTE_BATCH_MHA_P2P_COMM"] == "1"
