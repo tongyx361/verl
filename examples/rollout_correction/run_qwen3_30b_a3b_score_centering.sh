@@ -249,6 +249,20 @@ case "${TRAIN_BACKEND}" in
         if [ -n "${ACTOR_EXPORT_FP32_MASTER_WEIGHTS}" ]; then
             FP8_ARGS+=(actor_rollout_ref.actor.megatron.export_fp32_master_weights=${ACTOR_EXPORT_FP32_MASTER_WEIGHTS})
         fi
+        # Under Hopper FP8 + DeepEP (flex/deepep), fast FP8 MoE backward keeps both
+        # 64-CTA DATA_PARALLEL_GROUP_WITH_CP and 64-CTA EXPERT_DATA_PARALLEL_GROUP
+        # async overlap_grad_reduce kernels resident simultaneously with 20-SM DeepEP
+        # persistent NVLink barrier kernels (64 + 64 + 20 = 148 > 132 H100 SMs), causing
+        # SM-residency starvation ("DeepEP timeout check failed"). Synchronous post-backward
+        # grad reduce (overlap_grad_reduce=False) is bit-for-bit identical and serializes
+        # DP/EDP collectives cleanly after DeepEP completes.
+        if [ "${ACTOR_FP8_MODE}" != "none" ] && [ "${ACTOR_MOE_DISPATCHER}" = "flex" ] && [ "${ACTOR_MOE_FLEX_BACKEND}" = "deepep" ]; then
+            ACTOR_OVERLAP_GRAD_REDUCE=${ACTOR_OVERLAP_GRAD_REDUCE:-False}
+            ACTOR_HIGH_PRIORITY_A2A_STREAM=${ACTOR_HIGH_PRIORITY_A2A_STREAM:-False}
+        else
+            ACTOR_OVERLAP_GRAD_REDUCE=${ACTOR_OVERLAP_GRAD_REDUCE:-True}
+            ACTOR_HIGH_PRIORITY_A2A_STREAM=${ACTOR_HIGH_PRIORITY_A2A_STREAM:-True}
+        fi
         BACKEND_ARGS=(
             model_engine=megatron
             actor_rollout_ref.actor.optim.lr_decay_style=constant
@@ -271,14 +285,14 @@ case "${TRAIN_BACKEND}" in
             ++${TF}.moe_router_dtype=fp32
             ++${TF}.moe_token_dispatcher_type=${ACTOR_MOE_DISPATCHER}
             ++${TF}.moe_flex_dispatcher_backend=${ACTOR_MOE_FLEX_BACKEND}
-            ++${TF}.high_priority_a2a_comm_stream=True
+            ++${TF}.high_priority_a2a_comm_stream=${ACTOR_HIGH_PRIORITY_A2A_STREAM}
             ++${TF}.apply_rope_fusion=True
             ++${TF}.masked_softmax_fusion=True
             ++${TF}.bias_activation_fusion=True
             ++${TF}.bias_dropout_fusion=True
             ++${TF}.gradient_accumulation_fusion=True
             ++${TF}.persist_layer_norm=True
-            ++${DDP}.overlap_grad_reduce=True
+            ++${DDP}.overlap_grad_reduce=${ACTOR_OVERLAP_GRAD_REDUCE}
             "${FP8_ARGS[@]}"
             actor_rollout_ref.rollout.quantization.linear=${ROLLOUT_QUANT_LINEAR}
             actor_rollout_ref.rollout.quantization.moe=${ROLLOUT_QUANT_MOE}
