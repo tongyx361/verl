@@ -352,7 +352,13 @@ class MegatronEngine(BaseEngine):
         self._fp8_param_dual_state = fp8_param_dual_state_enabled(override_transformer_config)
         self._fp8_param_bf16_layers = bf16_layers_at_start_end(override_transformer_config)
         ensure_hopper_fp8_blockwise_fp32_scales(override_transformer_config)
-        ensure_fp8_param_precision_defaults(override_transformer_config, self.model_config.hf_config)
+        ensure_fp8_param_precision_defaults(
+            override_transformer_config,
+            self.model_config.hf_config,
+            tensor_model_parallel_size=self.engine_config.tensor_model_parallel_size,
+            context_parallel_size=self.engine_config.context_parallel_size,
+            dynamic_context_parallel=self.engine_config.dynamic_context_parallel,
+        )
         if self._fp8_param_moe_only:
             apply_fp8_param_moe_only_overrides(
                 override_transformer_config,

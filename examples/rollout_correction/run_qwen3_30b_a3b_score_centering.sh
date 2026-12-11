@@ -240,18 +240,25 @@ case "${TRAIN_BACKEND}" in
         if [ -n "${ACTOR_EXPORT_FP32_MASTER_WEIGHTS}" ]; then
             FP8_ARGS+=(actor_rollout_ref.actor.megatron.export_fp32_master_weights=${ACTOR_EXPORT_FP32_MASTER_WEIGHTS})
         fi
-        # Under CUDA_DEVICE_MAX_CONNECTIONS=1 (required by Hopper CP>=4 ring P2P to serialize
-        # TE AttnFuncWithCPAndKVP2P's alternating flash_attn_streams), mixed FP8/BF16 parameter
-        # buffers can otherwise fire async mid-backward DATA_PARALLEL_GROUP_WITH_CP grad-reduce
-        # collectives between CP ring P2P steps (or contend with DeepEP persistent barrier SMs).
-        # Synchronous post-backward grad reduce (overlap_grad_reduce=False) is bit-for-bit identical
-        # and serializes DP/EDP collectives cleanly after backward completes.
+        # Under FP8 + CP>1 + DeepEP (e.g. TP=1, CP=4, EP=8 where two CP=4 groups share an EP=8 node),
+        # TE's default cp_comm_type=p2p (AttnFuncWithCPAndKVP2P) launches unbatched 2-rank lazy P2P
+        # isend/irecv across two alternating CUDA streams ([current_stream, cp_stream]), which can
+        # deadlock against DeepEP's intranode NVLink barriers during te_checkpoint recompute+backward.
+        # Qwen3-30B-A3B has 32 Q heads and 4 KV heads (divisible by TP*CP=4), so cp_comm_type=a2a
+        # (AttnFuncWithCPAndQKVOA2A, Ulysses single-stream all_to_all_single) eliminates all dual-stream
+        # P2P sub-communicators while matching CP=1 causal FlashAttention bit-for-bit (0.0 logprob diff).
         if [ "${ACTOR_FP8_MODE}" != "none" ]; then
             ACTOR_OVERLAP_GRAD_REDUCE=${ACTOR_OVERLAP_GRAD_REDUCE:-False}
             ACTOR_HIGH_PRIORITY_A2A_STREAM=${ACTOR_HIGH_PRIORITY_A2A_STREAM:-False}
+            if [ "${ACTOR_CP}" -gt 1 ]; then
+                ACTOR_CP_COMM_TYPE=${ACTOR_CP_COMM_TYPE:-a2a}
+            fi
         else
             ACTOR_OVERLAP_GRAD_REDUCE=${ACTOR_OVERLAP_GRAD_REDUCE:-True}
             ACTOR_HIGH_PRIORITY_A2A_STREAM=${ACTOR_HIGH_PRIORITY_A2A_STREAM:-True}
+        fi
+        if [ -n "${ACTOR_CP_COMM_TYPE:-}" ]; then
+            FP8_ARGS+=(++${TF}.cp_comm_type=${ACTOR_CP_COMM_TYPE})
         fi
         BACKEND_ARGS=(
             model_engine=megatron

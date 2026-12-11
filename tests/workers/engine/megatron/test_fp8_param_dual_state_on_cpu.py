@@ -206,10 +206,11 @@ def test_score_centering_recipe_actor_fp8_mode_cli(tmp_path: Path, fp8_mode: str
         assert tok in args
     assert not any("moe_router_padding_for_quantization=True" in a for a in args)
     if fp8_mode == "none":
-        assert not any(".fp8=" in a or ".fp8_param" in a for a in args)
+        assert not any(".fp8=" in a or ".fp8_param" in a or ".cp_comm_type=" in a for a in args)
         assert "++actor_rollout_ref.actor.megatron.override_ddp_config.overlap_grad_reduce=True" in args
     else:
         assert "++actor_rollout_ref.actor.megatron.override_ddp_config.overlap_grad_reduce=False" in args
+        assert "++actor_rollout_ref.actor.megatron.override_transformer_config.cp_comm_type=a2a" in args
 
 
 def test_ensure_detached_fp8_main_param_shards_lifecycle(monkeypatch):
@@ -335,6 +336,86 @@ def test_ensure_fp8_param_precision_defaults_and_moe_contract():
     assert valid_moe_cfg["fp8_param"] is False
     assert "moe_router_padding_for_quantization" not in valid_moe_cfg
     assert "quant_recipe" in valid_moe_cfg
+
+
+def test_ensure_fp8_param_precision_defaults_cp_comm_type_a2a():
+    qwen3_30b_hf = SimpleNamespace(
+        num_hidden_layers=48,
+        num_experts=128,
+        num_attention_heads=32,
+        num_key_value_heads=4,
+    )
+    # Divisible GQA heads (32 % 4 == 0, 4 % 4 == 0) under static CP=4 -> auto-default cp_comm_type="a2a"
+    cfg_cp4: dict[str, object] = {"fp8": "e4m3", "fp8_recipe": "blockwise", "fp8_param_moe_only": True}
+    ensure_fp8_param_precision_defaults(
+        cfg_cp4,
+        qwen3_30b_hf,
+        tensor_model_parallel_size=1,
+        context_parallel_size=4,
+    )
+    assert cfg_cp4["cp_comm_type"] == "a2a"
+
+    # CP=1 -> leaves cp_comm_type unset
+    cfg_cp1: dict[str, object] = {"fp8": "e4m3", "fp8_recipe": "blockwise", "fp8_param_moe_only": True}
+    ensure_fp8_param_precision_defaults(
+        cfg_cp1,
+        qwen3_30b_hf,
+        tensor_model_parallel_size=1,
+        context_parallel_size=1,
+    )
+    assert "cp_comm_type" not in cfg_cp1
+
+    # TP=2, CP=4 -> tp*cp=8 > num_key_value_heads=4 (not divisible) -> leaves cp_comm_type unset
+    cfg_non_divisible: dict[str, object] = {"fp8": "e4m3", "fp8_recipe": "blockwise", "fp8_param_moe_only": True}
+    ensure_fp8_param_precision_defaults(
+        cfg_non_divisible,
+        qwen3_30b_hf,
+        tensor_model_parallel_size=2,
+        context_parallel_size=4,
+    )
+    assert "cp_comm_type" not in cfg_non_divisible
+
+    # Explicit user cp_comm_type="p2p" -> preserved verbatim
+    cfg_explicit: dict[str, object] = {
+        "fp8": "e4m3",
+        "fp8_recipe": "blockwise",
+        "fp8_param_moe_only": True,
+        "cp_comm_type": "p2p",
+    }
+    ensure_fp8_param_precision_defaults(
+        cfg_explicit,
+        qwen3_30b_hf,
+        tensor_model_parallel_size=1,
+        context_parallel_size=4,
+    )
+    assert cfg_explicit["cp_comm_type"] == "p2p"
+
+    # Dynamic CP / MLA / experimental attention variants -> never force a2a
+    cfg_dcp: dict[str, object] = {"fp8": "e4m3", "fp8_recipe": "blockwise", "fp8_param_moe_only": True}
+    ensure_fp8_param_precision_defaults(
+        cfg_dcp,
+        qwen3_30b_hf,
+        tensor_model_parallel_size=1,
+        context_parallel_size=4,
+        dynamic_context_parallel=True,
+    )
+    assert "cp_comm_type" not in cfg_dcp
+
+    mla_hf = SimpleNamespace(
+        num_hidden_layers=48,
+        num_experts=128,
+        num_attention_heads=32,
+        num_key_value_heads=32,
+        kv_lora_rank=512,
+    )
+    cfg_mla: dict[str, object] = {"fp8": "e4m3", "fp8_recipe": "blockwise", "fp8_param_moe_only": True}
+    ensure_fp8_param_precision_defaults(
+        cfg_mla,
+        mla_hf,
+        tensor_model_parallel_size=1,
+        context_parallel_size=4,
+    )
+    assert "cp_comm_type" not in cfg_mla
 
 
 def test_is_routed_expert_module_matching():

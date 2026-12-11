@@ -194,15 +194,60 @@ def ensure_hopper_fp8_blockwise_fp32_scales(override_transformer_config: Mapping
         patch_te_float8_block_scaling_fp32_scales()
 
 
+def _can_default_cp_comm_type_to_a2a(
+    override_transformer_config: Mapping[str, Any],
+    hf_config: Any,
+    *,
+    tensor_model_parallel_size: int = 1,
+    context_parallel_size: int = 1,
+    dynamic_context_parallel: bool = False,
+) -> bool:
+    """Return True when FP8 Context Parallelism can safely default to Ulysses ``cp_comm_type='a2a'``.
+
+    Transformer Engine's default ``cp_comm_type='p2p'`` (``AttnFuncWithCPAndKVP2P``) launches
+    unbatched 2-rank lazy P2P ``isend``/``irecv`` collectives across alternating CUDA streams
+    (``[current_stream, cp_stream]``), which can deadlock against DeepEP's persistent intranode
+    NVLink barriers during FP8 ``te_checkpoint`` recompute+backward when two ``CP=4`` groups share
+    an ``EP=8`` node. ``AttnFuncWithCPAndQKVOA2A`` (``cp_comm_type='a2a'``) executes all NCCL
+    communication via single-stream ``all_to_all_single`` on the 4-rank ``cp_group`` and matches
+    ``CP=1`` exact causal FlashAttention bit-for-bit, requiring ``num_attention_heads`` and
+    ``num_key_value_heads`` to be divisible by ``tp_size * cp_size``.
+    """
+    if dynamic_context_parallel or int(context_parallel_size) <= 1:
+        return False
+    if override_transformer_config.get("cp_comm_type") is not None:
+        return False
+    if override_transformer_config.get("experimental_attention_variant") is not None:
+        return False
+    if bool(override_transformer_config.get("multi_latent_attention", False)):
+        return False
+    if hf_config is None:
+        return False
+    decoder = text_config(hf_config)
+    if hf_config_get(decoder, "kv_lora_rank") is not None:
+        return False
+    num_heads = int(hf_config_get(decoder, "num_attention_heads") or 0)
+    num_kv_heads = int(hf_config_get(decoder, "num_key_value_heads") or num_heads or 0)
+    tp_cp = max(int(tensor_model_parallel_size), 1) * int(context_parallel_size)
+    return num_heads > 0 and num_kv_heads > 0 and (num_heads % tp_cp == 0) and (num_kv_heads % tp_cp == 0)
+
+
 def ensure_fp8_param_precision_defaults(
     override_transformer_config: dict[str, Any],
     hf_config: Any,
+    *,
+    tensor_model_parallel_size: int = 1,
+    context_parallel_size: int = 1,
+    dynamic_context_parallel: bool = False,
 ) -> None:
     """Enforce mature module exemptions and FP32 numerical defaults for FP8 MoE & Native FP8 Dual-State QAT.
 
     1. For any FP8 MoE configuration, router gating GEMMs and Top-K routing score computation default to
        ``fp32`` (``moe_router_dtype='fp32'``).
-    2. Under Native FP8 Dual-State QAT, output projection (``output_layer`` / ``lm_head``) and Dot-Product /
+    2. For any static-CP FP8 configuration whose Q/KV head counts are divisible by ``tp_size * cp_size``,
+       default ``cp_comm_type='a2a'`` (Ulysses single-stream ``all_to_all_single``) when unset to avoid TE
+       ``AttnFuncWithCPAndKVP2P`` dual-stream unbatched P2P deadlocks under FP8 activation recomputation.
+    3. Under Native FP8 Dual-State QAT, output projection (``output_layer`` / ``lm_head``) and Dot-Product /
        Multi-Head Core Attention must remain exempt from FP8 quantization, ``attention_softmax_in_fp32=True``
        is enforced, and sub-FP32 router dtypes are rejected.
     """
@@ -214,6 +259,15 @@ def ensure_fp8_param_precision_defaults(
     )
     if has_moe and override_transformer_config.get("moe_router_dtype") is None:
         override_transformer_config["moe_router_dtype"] = "fp32"
+
+    if _can_default_cp_comm_type_to_a2a(
+        override_transformer_config,
+        hf_config,
+        tensor_model_parallel_size=tensor_model_parallel_size,
+        context_parallel_size=context_parallel_size,
+        dynamic_context_parallel=dynamic_context_parallel,
+    ):
+        override_transformer_config["cp_comm_type"] = "a2a"
 
     if not fp8_param_dual_state_enabled(override_transformer_config):
         return
@@ -714,6 +768,7 @@ def attest_fp8_param_dual_state_runtime(
         "fp8_param_count_per_rank": fp8_param_count,
         "exempt_param_counts_per_rank": exempt_counts,
         "carved_bf16_layers": sorted(carved),
+        "cp_comm_type": getattr(tf_config, "cp_comm_type", None),
         "moe_router_dtype": router_dtype,
         "attention_softmax_in_fp32": bool(getattr(tf_config, "attention_softmax_in_fp32", False)),
         "fp8_dot_product_attention": bool(getattr(tf_config, "fp8_dot_product_attention", False)),
