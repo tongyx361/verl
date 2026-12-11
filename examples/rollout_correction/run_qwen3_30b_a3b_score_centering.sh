@@ -191,10 +191,57 @@ case "${TRAIN_BACKEND}" in
         ACTOR_MOE_DISPATCHER=${ACTOR_MOE_DISPATCHER:-flex}
         ACTOR_MOE_FLEX_BACKEND=${ACTOR_MOE_FLEX_BACKEND:-deepep}
         ACTOR_USE_DIST_CKPT=${ACTOR_USE_DIST_CKPT:-False}
+        # Optional Native FP8 Dual-State actor training mode (default: none = BF16 working weights):
+        #   - none               : Standard BF16 working weights + FP32 master weights
+        #   - moe_fp8_param      : Routed-expert 128x128 FP8_BLOCK primary weights (no BF16 expert copy) + BF16 dense
+        #   - full_fp8_param     : Full TE linear + MoE 128x128 FP8_BLOCK primary weights (no BF16 working copy)
+        #   - full_fp8_bf16_param: Stock FP8 blockwise compute with BF16 working weights (fp8_param=False)
+        ACTOR_FP8_MODE=${ACTOR_FP8_MODE:-none}
+        ACTOR_EXPORT_FP32_MASTER_WEIGHTS=${ACTOR_EXPORT_FP32_MASTER_WEIGHTS:-}
         PPO_MAX_TOKEN_LEN_PER_GPU=${PPO_MAX_TOKEN_LEN_PER_GPU:-32768}
         UV_BACKEND_EXTRA=megatron
         TF=actor_rollout_ref.actor.megatron.override_transformer_config
         DDP=actor_rollout_ref.actor.megatron.override_ddp_config
+        FP8_ARGS=()
+        case "${ACTOR_FP8_MODE}" in
+            none)
+                ;;
+            moe_fp8_param)
+                export NVTE_FP8_BLOCK_SCALING_FP32_SCALES=${NVTE_FP8_BLOCK_SCALING_FP32_SCALES:-1}
+                FP8_ARGS=(
+                    ++${TF}.fp8=e4m3
+                    ++${TF}.fp8_recipe=blockwise
+                    ++${TF}.fp8_param_moe_only=True
+                    ++${DDP}.fp8_param_gather=True
+                )
+                ;;
+            full_fp8_param)
+                export NVTE_FP8_BLOCK_SCALING_FP32_SCALES=${NVTE_FP8_BLOCK_SCALING_FP32_SCALES:-1}
+                FP8_ARGS=(
+                    ++${TF}.fp8=e4m3
+                    ++${TF}.fp8_recipe=blockwise
+                    ++${TF}.fp8_param=True
+                    ++${TF}.moe_router_padding_for_quantization=True
+                    ++${DDP}.fp8_param_gather=True
+                )
+                ;;
+            full_fp8_bf16_param)
+                export NVTE_FP8_BLOCK_SCALING_FP32_SCALES=${NVTE_FP8_BLOCK_SCALING_FP32_SCALES:-1}
+                FP8_ARGS=(
+                    ++${TF}.fp8=e4m3
+                    ++${TF}.fp8_recipe=blockwise
+                    ++${TF}.fp8_param=False
+                    ++${TF}.moe_router_padding_for_quantization=True
+                )
+                ;;
+            *)
+                echo "Unsupported ACTOR_FP8_MODE='${ACTOR_FP8_MODE}'. Choose from: none | moe_fp8_param | full_fp8_param | full_fp8_bf16_param" >&2
+                exit 1
+                ;;
+        esac
+        if [ -n "${ACTOR_EXPORT_FP32_MASTER_WEIGHTS}" ]; then
+            FP8_ARGS+=(actor_rollout_ref.actor.megatron.export_fp32_master_weights=${ACTOR_EXPORT_FP32_MASTER_WEIGHTS})
+        fi
         BACKEND_ARGS=(
             model_engine=megatron
             actor_rollout_ref.actor.optim.lr_decay_style=constant
@@ -225,6 +272,7 @@ case "${TRAIN_BACKEND}" in
             ++${TF}.gradient_accumulation_fusion=True
             ++${TF}.persist_layer_norm=True
             ++${DDP}.overlap_grad_reduce=True
+            "${FP8_ARGS[@]}"
             actor_rollout_ref.rollout.quantization.linear=${ROLLOUT_QUANT_LINEAR}
             actor_rollout_ref.rollout.quantization.moe=${ROLLOUT_QUANT_MOE}
             actor_rollout_ref.rollout.quantization.moe_activation=${ROLLOUT_QUANT_MOE_ACTIVATION}

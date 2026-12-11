@@ -27,6 +27,7 @@ from verl.workers.engine.megatron.models.bridge_checkpoint import (
     build_conversion_optimizer,
     compare_hf_weights,
     export_fp32_master_hf_weights,
+    get_bridge_conversion_tasks,
     get_dynamic_pipeline_shards,  # noqa: F401 (compatibility for existing callers)
     initialize_conversion,
     inspect_optimizer_dist_checkpoint,
@@ -144,6 +145,12 @@ class MegatronModelMerger(BaseModelMerger):
                 use_distributed_optimizer=self._optim_spec.use_distributed_optimizer,
                 first_stage_layers=parallel_cfg["first_stage_layers"],
                 last_stage_layers=parallel_cfg["last_stage_layers"],
+                fp8=parallel_cfg.get("fp8"),
+                fp8_recipe=parallel_cfg.get("fp8_recipe"),
+                fp8_param=bool(parallel_cfg.get("fp8_param", False)),
+                fp8_param_moe_only=bool(parallel_cfg.get("fp8_param_moe_only", False)),
+                quant_recipe=parallel_cfg.get("quant_recipe"),
+                grad_reduce_in_fp32=self._optim_spec.grad_reduce_in_fp32,
             )
             self.optimizer = build_conversion_optimizer(
                 self.models,
@@ -187,7 +194,7 @@ class MegatronModelMerger(BaseModelMerger):
         base_hf: Path | None,
     ) -> None:
         populated_ids = {id(p) for p in populated_params}
-        tasks = self.bridge.get_conversion_tasks(self.models) or ()
+        tasks = get_bridge_conversion_tasks(self.bridge, self.models) or ()
 
         local_error: tuple[str, str] | None = None
         for task in tasks:

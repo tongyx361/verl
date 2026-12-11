@@ -235,6 +235,7 @@ class McoreModuleWrapperConfig:
     use_distributed_optimizer: bool = True
     use_layer_wise_distributed_optimizer: bool = False
     use_megatron_fsdp: bool = False
+    fp8_param_moe_only: bool = False
 
 
 def make_megatron_module(
@@ -355,13 +356,16 @@ def make_megatron_module(
 
     # Now call provide_distributed_model with all hooks registered
     # Hooks will be applied automatically before DDP wrapping
-    model = provider.provide_distributed_model(
-        wrap_with_ddp=wrap_config.wrap_with_ddp and not layer_wise_ddp,
-        ddp_config=ddp_config,
-        fp16=provider.fp16,
-        bf16=provider.bf16,
-        use_megatron_fsdp=wrap_config.use_megatron_fsdp,
-    )
+    from verl.workers.engine.megatron.utils.fp8_param import maybe_moe_only_fp8_param_init
+
+    with maybe_moe_only_fp8_param_init(provider, enabled=wrap_config.fp8_param_moe_only):
+        model = provider.provide_distributed_model(
+            wrap_with_ddp=wrap_config.wrap_with_ddp and not layer_wise_ddp,
+            ddp_config=ddp_config,
+            fp16=provider.fp16,
+            bf16=provider.bf16,
+            use_megatron_fsdp=wrap_config.use_megatron_fsdp,
+        )
 
     if layer_wise_ddp:
         if not isinstance(model, list):
@@ -520,21 +524,28 @@ def offload_megatron_model_to_cpu(models):
                         buffer.grad_data.storage().resize_(0)
             # Offload frozen parameters not in DDP buffers (e.g. base model in LoRA/PEFT)
             # DDP buffers only contain requires_grad=True params, so frozen params must be offloaded separately.
+            from verl.workers.engine.megatron.utils.fp8_param import is_fp8_model_param, offload_fp8_param_aux_to_cpu
+
             for param in model_chunk.module.parameters():
-                if not param.requires_grad and param.device.type != "cpu":
+                if not param.requires_grad and param.device.type != "cpu" and not is_fp8_model_param(param):
                     param.data = param.data.to("cpu", non_blocking=True)
+            offload_fp8_param_aux_to_cpu(model_chunk)
         else:
             # we need this for ref module
+            from verl.workers.engine.megatron.utils.fp8_param import is_fp8_model_param, offload_fp8_param_aux_to_cpu
+
             for _, param in model_chunk.named_parameters():
-                old_data = param.data
-                param.data = param.data.to("cpu")
-                if _can_safely_resize_storage(old_data):
-                    old_data.storage().resize_(0)
+                if not is_fp8_model_param(param):
+                    old_data = param.data
+                    param.data = param.data.to("cpu")
+                    if _can_safely_resize_storage(old_data):
+                        old_data.storage().resize_(0)
                 if param.grad is not None:
                     old_grad = param.grad
                     param.grad = param.grad.to("cpu")
                     if _can_safely_resize_storage(old_grad):
                         old_grad.storage().resize_(0)
+            offload_fp8_param_aux_to_cpu(model_chunk)
 
         # Drop Transformer-Engine FP8 weight-workspace caches, which hold quantized
         # copies of the weights on GPU and are not covered by the parameter offload above.
@@ -577,18 +588,25 @@ def load_megatron_model_to_gpu(models, load_grad=True, load_frozen_params=True):
                         buffer.param_data.copy_(buffer.param_data.cpu_data, non_blocking=True)
 
             # Load frozen parameters that were offloaded (e.g. base model in LoRA/PEFT)
+            from verl.workers.engine.megatron.utils.fp8_param import is_fp8_model_param, load_fp8_param_aux_to_gpu
+
             if load_frozen_params:
                 device_id = get_device_id()
                 for param in model_chunk.module.parameters():
-                    if not param.requires_grad and param.device.type == "cpu":
+                    if not param.requires_grad and param.device.type == "cpu" and not is_fp8_model_param(param):
                         param.data = param.data.to(device_id, non_blocking=True)
+            load_fp8_param_aux_to_gpu(model_chunk, rebuild_columnwise=load_grad)
         else:
             # we need this for ref module
+            from verl.workers.engine.megatron.utils.fp8_param import is_fp8_model_param, load_fp8_param_aux_to_gpu
+
             device_id = get_device_id()
             for _, param in model_chunk.named_parameters():
-                param.data = param.data.to(device_id, non_blocking=True)
+                if not is_fp8_model_param(param):
+                    param.data = param.data.to(device_id, non_blocking=True)
                 if param.grad is not None:
                     param.grad = param.grad.to(device_id, non_blocking=True)
+            load_fp8_param_aux_to_gpu(model_chunk, rebuild_columnwise=load_grad)
     get_torch_device().empty_cache()
 
 
@@ -1309,15 +1327,29 @@ def copy_megatron_model_to_cpu(models):
                     buffer_list.append(buffer_state)
                 buffer_states.append(buffer_list)
 
-            cpu_state[f"model_chunk_{model_idx}"] = {"buffer_states": buffer_states, "is_ddp": True}
+            from verl.workers.engine.megatron.utils.fp8_param import snapshot_fp8_param_aux_to_cpu
+
+            cpu_state[f"model_chunk_{model_idx}"] = {
+                "buffer_states": buffer_states,
+                "fp8_aux": snapshot_fp8_param_aux_to_cpu(model_chunk, is_ddp=True),
+                "is_ddp": True,
+            }
         else:
             # Handle non-DDP models (ref module)
+            from verl.workers.engine.megatron.utils.fp8_param import is_fp8_model_param, snapshot_fp8_param_aux_to_cpu
+
             model_state = {}
             for name, param in model_chunk.named_parameters():
+                if is_fp8_model_param(param):
+                    continue
                 param_state = {"data": param.data.cpu().clone().pin_memory()}
                 model_state[name] = param_state
 
-            cpu_state[f"model_chunk_{model_idx}"] = {"model_state": model_state, "is_ddp": False}
+            cpu_state[f"model_chunk_{model_idx}"] = {
+                "model_state": model_state,
+                "fp8_aux": snapshot_fp8_param_aux_to_cpu(model_chunk, is_ddp=False),
+                "is_ddp": False,
+            }
 
     return cpu_state
 
@@ -1351,14 +1383,20 @@ def restore_megatron_model_from_cpu(models, cpu_state):
                             buffer.param_data.data.copy_(buffer_state["param_data"].to(buffer.param_data.device))
                         else:
                             buffer.param_data.cpu_data.copy_(buffer_state["param_data"])
+            from verl.workers.engine.megatron.utils.fp8_param import restore_fp8_param_aux_from_cpu
+
+            restore_fp8_param_aux_from_cpu(model_chunk, chunk_state.get("fp8_aux"))
 
         elif not chunk_state["is_ddp"] and not isinstance(model_chunk, DDP):
             # Restore non-DDP models
+            from verl.workers.engine.megatron.utils.fp8_param import is_fp8_model_param, restore_fp8_param_aux_from_cpu
+
             model_state = chunk_state["model_state"]
             for name, param in model_chunk.named_parameters():
-                if name in model_state:
+                if name in model_state and not is_fp8_model_param(param):
                     param_state = model_state[name]
                     param.data.copy_(param_state["data"].to(param.device))
+            restore_fp8_param_aux_from_cpu(model_chunk, chunk_state.get("fp8_aux"))
 
 
 def normalize_model_name(name, pp_rank, vpp_rank, transformer_config, layer_name="layers"):

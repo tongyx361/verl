@@ -12,10 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
+import copy
+import itertools
 import json
 import logging
 import os
 import random
+import weakref
 from dataclasses import fields, is_dataclass
 from enum import Enum
 
@@ -58,6 +62,137 @@ if not mcore_ge_014:
 _SKIP_CONFIG_VALUE = object()
 
 
+@contextlib.contextmanager
+def _in_place_fused_adam_checkpoint_load(optimizer):
+    """Avoid 2x-3x transient GPU memory spikes in TE ``FusedAdam.load_state_dict`` during checkpoint load.
+
+    Stock ``DistributedOptimizer`` + Transformer Engine ``FusedAdam.load_state_dict`` causes two transient
+    multi-tens-of-GiB GPU memory spikes on resume:
+    1. When ``len(inner_opt.state) == 0``, ``DistributedOptimizer.load_state_dict`` allocates a full set of
+       dummy CUDA state tensors before ``FusedAdam.load_state_dict`` allocates a second set.
+    2. ``FusedAdam.load_state_dict`` calls ``torch.optim.Optimizer.load_state_dict(state_dict)`` (which
+       ``deepcopy``s and casts every state tensor) and then resets ``self.state[param] = {}``, reallocating
+       every ``exp_avg`` / ``exp_avg_sq`` buffer while the incoming buffers are still live.
+
+    Pre-initializing ``FusedAdam.state`` once and updating ``param_groups`` / ``self.state`` in place keeps
+    peak optimizer-load GPU memory strictly at 1x while preserving identical ``FusedAdam`` state and step semantics.
+    """
+    try:
+        from torch.distributed.tensor import DTensor
+        from transformer_engine.pytorch.optimizers.fused_adam import FusedAdam
+    except Exception:
+        yield
+        return
+
+    if not (isinstance(FusedAdam, type) and issubclass(FusedAdam, torch.optim.Optimizer)):
+        yield
+        return
+
+    sub_optimizers = getattr(optimizer, "chained_optimizers", None) or ([optimizer] if optimizer is not None else [])
+    has_fused_adam = False
+    for dist_opt in sub_optimizers:
+        inner = getattr(dist_opt, "optimizer", None)
+        if not isinstance(inner, FusedAdam):
+            continue
+        has_fused_adam = True
+        if (
+            len(inner.state) == 0
+            and hasattr(dist_opt, "gbuf_ranges")
+            and hasattr(dist_opt, "model_param_group_index_map")
+            and hasattr(dist_opt, "optimizer_state_keys")
+        ):
+            opt_cfg = getattr(dist_opt, "config", None)
+            need_master = bool(getattr(opt_cfg, "use_precision_aware_optimizer_no_fp8_or_ds_fp8", False))
+            cfg_bf16 = bool(getattr(opt_cfg, "bf16", False))
+            for gbuf_range_maps in dist_opt.gbuf_ranges:
+                for gbuf_range_map_for_all_buckets in gbuf_range_maps.values():
+                    for gbuf_range_map in gbuf_range_map_for_all_buckets:
+                        for model_param in gbuf_range_map["param_map"]:
+                            group_index, group_order = dist_opt.model_param_group_index_map[model_param]
+                            main_param = inner.param_groups[group_index]["params"][group_order]
+                            if main_param not in inner.state:
+                                inner.state[main_param] = {}
+                            for state_key in dist_opt.optimizer_state_keys:
+                                if state_key not in inner.state[main_param]:
+                                    inner._initialize_state(main_param, state_key, False)
+                            if need_master and "master_param" not in inner.state[main_param]:
+                                store_rem = bool(
+                                    inner.store_param_remainders and cfg_bf16 and main_param.dtype == torch.bfloat16
+                                )
+                                inner._initialize_state(
+                                    main_param, "master_param", False, store_param_remainders=store_rem
+                                )
+
+    if not has_fused_adam:
+        yield
+        return
+
+    orig_load_state_dict = FusedAdam.load_state_dict
+
+    def _in_place_load_state_dict(self, state_dict):
+        prev_state = {p: dict(st) for p, st in self.state.items()}
+        prev_scales = {p: dict(sc) for p, sc in getattr(self, "_scales", {}).items()}
+        saved_groups = copy.deepcopy(state_dict["param_groups"])
+        torch.optim.Optimizer.load_state_dict(self, {"state": {}, "param_groups": saved_groups})
+        self.state.update(prev_state)
+        if hasattr(self, "_scales"):
+            self._scales.update(prev_scales)
+
+        id_map = dict(
+            zip(
+                itertools.chain.from_iterable(g["params"] for g in saved_groups),
+                itertools.chain.from_iterable(g["params"] for g in self.param_groups),
+                strict=False,
+            )
+        )
+        incoming_state = state_dict["state"]
+        active_params = {id_map[k] for k in incoming_state if k in id_map}
+        for stale_param in [p for p in self.state if p not in active_params]:
+            del self.state[stale_param]
+            if hasattr(self, "_scales"):
+                self._scales.pop(stale_param, None)
+
+        for k, v in incoming_state.items():
+            if k not in id_map:
+                continue
+            param = id_map[k]
+            cur = self.state.get(param)
+            if cur is None:
+                cur = {}
+                self.state[param] = cur
+            else:
+                for stale_key in [sk for sk in cur if sk not in v or v[sk] is None]:
+                    del cur[stale_key]
+            for name, state in v.items():
+                if state is None:
+                    continue
+                if isinstance(state, DTensor):
+                    state = state._local_tensor
+                existing_ten = cur.get(name)
+                if isinstance(existing_ten, DTensor):
+                    existing_ten = existing_ten._local_tensor
+                if (
+                    isinstance(existing_ten, torch.Tensor)
+                    and isinstance(state, torch.Tensor)
+                    and existing_ten.data_ptr() == state.data_ptr()
+                    and existing_ten.shape == state.shape
+                    and existing_ten.dtype == state.dtype
+                ):
+                    continue
+                if self.store_param_remainders and name == "master_param" and param.dtype == torch.bfloat16:
+                    self.set_scaled_state(param, name, state)
+                    assert state.dtype == torch.int16
+                else:
+                    src = state if state.dtype == torch.float32 else state.float()
+                    self.set_scaled_state(param, name, src)
+
+    FusedAdam.load_state_dict = _in_place_load_state_dict
+    try:
+        yield
+    finally:
+        FusedAdam.load_state_dict = orig_load_state_dict
+
+
 def _to_json_safe_config_value(value, seen):
     if value is None or isinstance(value, str | int | float | bool):
         return value
@@ -67,6 +202,10 @@ def _to_json_safe_config_value(value, seen):
         return value.item()
     if callable(value):
         return _SKIP_CONFIG_VALUE
+    if hasattr(value, "_verl_raw_config_dict"):
+        return _to_json_safe_config_value(value._verl_raw_config_dict, seen)
+    if is_dataclass(value) and not isinstance(value, type):
+        return _to_json_safe_config_value(_config_to_shallow_dict(value), seen)
     if isinstance(value, list | tuple):
         value_id = id(value)
         if value_id in seen:
@@ -172,6 +311,8 @@ class MegatronCheckpointManager(BaseCheckpointManager):
         bridge=None,
         provider=None,
         peft_cls=None,
+        hf_weight_exporter_fn=None,
+        capture_unquantized_on_hf_load: bool = False,
         **kwargs,
     ):
         super().__init__(
@@ -197,6 +338,9 @@ class MegatronCheckpointManager(BaseCheckpointManager):
         self.provider = provider
         self.peft_cls = peft_cls
         self.use_megatron_fsdp = use_megatron_fsdp
+        self.hf_weight_exporter_fn = hf_weight_exporter_fn
+        self.capture_unquantized_on_hf_load = bool(capture_unquantized_on_hf_load)
+        self._last_loaded_unquantized_cpu_sd = None
         self.rank = torch.distributed.get_rank()
 
         # ``use_dist_checkpointing`` selects Megatron shards for the ``model``
@@ -487,10 +631,10 @@ class MegatronCheckpointManager(BaseCheckpointManager):
         def _rel(abs_path: str) -> str:
             return os.path.relpath(abs_path, local_path)
 
-        model_dist_rel = _rel(get_model_dist_checkpoint_path(local_path))
-        optim_dist_rel = _rel(get_optimizer_dist_checkpoint_path(local_path))
-        extra_dist_rel = _rel(get_extra_dist_checkpoint_path(local_path))
-        hf_rel = _rel(get_hf_model_checkpoint_path(local_path))
+        model_dist_rel = os.path.join("model", "dist_ckpt")
+        optim_dist_rel = os.path.join("optimizer", "dist_ckpt")
+        extra_dist_rel = os.path.join("extra", "dist_ckpt")
+        hf_rel = os.path.join("model", "huggingface")
         transformer_config_rel = _rel(get_transformer_config_checkpoint_path(local_path))
 
         contents: dict[str, dict] = {}
@@ -630,8 +774,25 @@ class MegatronCheckpointManager(BaseCheckpointManager):
 
     # -- Load ------------------------------------------------------------------
 
+    def pop_loaded_unquantized_cpu_state(self):
+        """Return and clear any unquantized CPU state dict captured during the most recent HF weight load."""
+        sd = self._last_loaded_unquantized_cpu_sd
+        self._last_loaded_unquantized_cpu_sd = None
+        return sd
+
     def _load_model_as_hf_via_bridge(self, hf_model_path: str):
         """Load model weights through megatron-bridge."""
+        self._last_loaded_unquantized_cpu_sd = None
+        if self.capture_unquantized_on_hf_load and not self.should_load_optimizer:
+            from verl.workers.engine.megatron.utils.fp8_param import load_hf_weights_capturing_unquantized_cpu_state
+
+            self._last_loaded_unquantized_cpu_sd = load_hf_weights_capturing_unquantized_cpu_state(
+                self.bridge,
+                self.model,
+                hf_model_path,
+                capture_unquantized=True,
+            )
+            return
         self.bridge.load_hf_weights(self.model, hf_model_path)
 
     @staticmethod
@@ -739,7 +900,8 @@ class MegatronCheckpointManager(BaseCheckpointManager):
             self.model[0].load_state_dict(state_dict["model"], strict=True)
             log_with_rank(f"Loaded sharded model checkpoint from {local_path}", rank=self.rank, logger=logger)
         if self.should_load_optimizer:
-            self.optimizer.load_state_dict(state_dict["optimizer"])
+            with torch.no_grad():
+                self.optimizer.load_state_dict(state_dict["optimizer"])
             log_with_rank(f"Loaded optimizer checkpoint from {local_path}", rank=self.rank, logger=logger)
             if self.use_checkpoint_opt_param_scheduler:
                 assert "lr_scheduler" in state_dict, (
@@ -933,16 +1095,18 @@ class MegatronCheckpointManager(BaseCheckpointManager):
 
         # ── Load optimizer / LR scheduler ───────────────────────────────────
         if self.should_load_optimizer:
-            optim_sd = self._build_optimizer_state_dict(model_sharded_state_dict, metadata, is_loading=True)
-            loaded_optim = load_dist_checkpointing(
-                sharded_state_dict=optim_sd,
-                ckpt_dir=optim_dist_path,
-            )
-            assert "optimizer" in loaded_optim, (
-                f"Optimizer state dict not found in {loaded_optim.keys()}. "
-                f"Please check the checkpoint file {optim_dist_path}."
-            )
-            self.optimizer.load_state_dict(loaded_optim["optimizer"])
+            with _in_place_fused_adam_checkpoint_load(self.optimizer):
+                optim_sd = self._build_optimizer_state_dict(model_sharded_state_dict, metadata, is_loading=True)
+                loaded_optim = load_dist_checkpointing(
+                    sharded_state_dict=optim_sd,
+                    ckpt_dir=optim_dist_path,
+                )
+                assert "optimizer" in loaded_optim, (
+                    f"Optimizer state dict not found in {loaded_optim.keys()}. "
+                    f"Please check the checkpoint file {optim_dist_path}."
+                )
+                with torch.no_grad():
+                    self.optimizer.load_state_dict(loaded_optim["optimizer"])
             log_with_rank(f"Loaded optimizer checkpoint from {optim_dist_path}", rank=self.rank, logger=logger)
             if self.use_checkpoint_opt_param_scheduler:
                 assert "lr_scheduler" in loaded_optim, (
@@ -997,6 +1161,80 @@ class MegatronCheckpointManager(BaseCheckpointManager):
                 log_only_rank_0=True,
             )
         else:
+            exporter_fn = getattr(self, "hf_weight_exporter_fn", None)
+            if isinstance(exporter_fn, weakref.ReferenceType):
+                exporter_fn = exporter_fn()
+            weights_exporter = exporter_fn() if callable(exporter_fn) else None
+            if weights_exporter is not None:
+                from megatron.bridge.models.hf_pretrained.state import SafeTensorsStateSource
+
+                state = getattr(getattr(self.bridge, "hf_pretrained", None), "state", None)
+                source = getattr(state, "source", None)
+                if isinstance(source, SafeTensorsStateSource):
+                    save_kwargs = {"strict": self.checkpoint_config.strict}
+                    try:
+                        from megatron.bridge.models.conversion import auto_bridge as _ab
+
+                        if all(
+                            hasattr(_ab, fn)
+                            for fn in (
+                                "_saved_config_disables_mtp",
+                                "_config_disables_mtp",
+                                "_model_omits_mtp",
+                                "_mtp_source_key_prefixes",
+                            )
+                        ):
+                            model_instance = (
+                                self.bridge._get_model_instance(self.model)
+                                if hasattr(self.bridge, "_get_model_instance")
+                                else None
+                            )
+                            model_config = getattr(model_instance, "config", None)
+                            hf_config = getattr(self.bridge.hf_pretrained, "config", self.bridge.hf_pretrained)
+                            mtp_disabled = (
+                                _ab._saved_config_disables_mtp(hf_ckpt_path)
+                                or any(_ab._config_disables_mtp(cfg) for cfg in (hf_config, model_config))
+                                or _ab._model_omits_mtp(model_config)
+                            )
+                            ignored_prefixes = (
+                                _ab._mtp_source_key_prefixes(source, hf_config, model_config) if mtp_disabled else ()
+                            ) or None
+                            if ignored_prefixes is not None:
+                                save_kwargs["ignored_source_key_prefixes"] = ignored_prefixes
+                    except ImportError:
+                        pass
+                    if torch.distributed.is_initialized():
+                        torch.distributed.barrier()
+                    gen_iter = iter(weights_exporter())
+                    save_error: BaseException | None = None
+                    try:
+                        source.save_generator(gen_iter, hf_ckpt_path, **save_kwargs)
+                    except BaseException as exc:
+                        save_error = exc
+                        for _ in gen_iter:
+                            pass
+                    if torch.distributed.is_initialized():
+                        backend = torch.distributed.get_backend()
+                        err_device = (
+                            torch.device(get_device_name(), get_torch_device().current_device())
+                            if is_device_available() and backend != "gloo"
+                            else torch.device("cpu")
+                        )
+                        failed = torch.tensor(
+                            [1 if save_error is not None else 0], dtype=torch.int32, device=err_device
+                        )
+                        torch.distributed.all_reduce(failed, op=torch.distributed.ReduceOp.MAX)
+                        if int(failed.item()) != 0:
+                            if save_error is not None:
+                                raise save_error
+                            raise RuntimeError(f"HF checkpoint export to {hf_ckpt_path} failed on writer rank")
+                    elif save_error is not None:
+                        raise save_error
+                    return
+                logger.warning(
+                    "Falling back to bridge.save_hf_weights because %s is not SafeTensorsStateSource",
+                    type(source).__name__,
+                )
             self.bridge.save_hf_weights(self.model, hf_ckpt_path, strict=self.checkpoint_config.strict)
 
     def _save_hf_config_and_tokenizer(self, local_path: str):

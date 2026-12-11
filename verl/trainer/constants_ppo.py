@@ -63,6 +63,22 @@ def _uses_megatron(config) -> bool:
     return False
 
 
+def _uses_megatron_fp8_blockwise(config) -> bool:
+    """Return True if any Megatron trainable role configures blockwise FP8."""
+    if config is None:
+        return False
+    from omegaconf import OmegaConf
+
+    for key in (
+        "actor_rollout_ref.actor.megatron.override_transformer_config",
+        "critic.megatron.override_transformer_config",
+    ):
+        tf_cfg = OmegaConf.select(config, key, default=None)
+        if tf_cfg is not None and tf_cfg.get("fp8") and str(tf_cfg.get("fp8_recipe", "") or "").lower() == "blockwise":
+            return True
+    return False
+
+
 def _uses_torch_profiler(config) -> bool:
     """Return True if the run collects traces with the torch profiler."""
     if config is None:
@@ -168,6 +184,10 @@ def get_ppo_ray_runtime_env(config=None):
     # Only Megatron on Hopper/Ampere needs CUDA_DEVICE_MAX_CONNECTIONS=1.
     if _is_hopper_or_ampere and _uses_megatron(config):
         runtime_env["env_vars"]["CUDA_DEVICE_MAX_CONNECTIONS"] = "1"
+    # Hopper (SM90) blockwise FP8 must evaluate NVTE_FP8_BLOCK_SCALING_FP32_SCALES=1 before
+    # Ray workers import transformer_engine so Float8BlockScaling defaults to continuous FP32 scales.
+    if (_major or 0) == 9 and _uses_megatron(config) and _uses_megatron_fp8_blockwise(config):
+        runtime_env["env_vars"]["NVTE_FP8_BLOCK_SCALING_FP32_SCALES"] = "1"
     for key in list(runtime_env["env_vars"].keys()):
         if os.environ.get(key) is not None:
             runtime_env["env_vars"].pop(key, None)
@@ -199,6 +219,7 @@ def get_ppo_ray_runtime_env(config=None):
         "FLASH_ATTENTION_DETERMINISTIC",
         "NCCL_DETERMINISTIC",
         "NCCL_ALGO",
+        "NVTE_FP8_BLOCK_SCALING_FP32_SCALES",
         *BATCH_INVARIANT_ENV,
     ):
         val = os.environ.get(key)

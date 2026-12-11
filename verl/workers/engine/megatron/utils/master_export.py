@@ -651,7 +651,7 @@ def _canonical_world_task_name(task: Any) -> str:
     if ".experts.local_experts." in raw:
         return re.sub(r"\.local_experts\.\d+\.", ".local_experts.*.", raw, count=1)
     if ".experts.linear_fc" in raw:
-        return re.sub(r"\.(weight|bias)\d+(?=$|\.)", r".\1*", raw, count=1)
+        return re.sub(r"\.(weight|bias)\d+(?=$|\.|_)", r".\1*", raw, count=1)
     return raw
 
 

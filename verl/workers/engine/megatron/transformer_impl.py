@@ -238,6 +238,16 @@ class MegatronEngine(BaseEngine):
         if self._real_nvfp4_enabled:
             logger.info("NVFP4 routed-expert training: BF16 layers at start/end=%d/%d", *self._real_nvfp4_bf16_layers)
 
+        from verl.workers.engine.megatron.utils.fp8_param import (
+            fp8_param_dual_state_enabled,
+            fp8_param_moe_only_enabled,
+        )
+
+        self._fp8_param_moe_only = fp8_param_moe_only_enabled(overrides)
+        self._fp8_param_dual_state = fp8_param_dual_state_enabled(overrides)
+        self._fp8_param_bf16_layers = bf16_layers_at_start_end(overrides)
+        self._pending_unquantized_cpu_sd = None
+
         # Router replay configuration for MoE models
         self.enable_routing_replay = self.engine_config.router_replay.mode != "disabled"
         logger.info(f"enable_routing_replay in MegatronEngine: {self.enable_routing_replay}")
@@ -327,6 +337,32 @@ class MegatronEngine(BaseEngine):
                 self.model_config.hf_config,
                 pipeline_size=self.engine_config.pipeline_model_parallel_size,
                 virtual_pipeline_size=self.engine_config.virtual_pipeline_model_parallel_size,
+            )
+        from verl.workers.engine.megatron.utils.fp8_param import (
+            apply_fp8_param_moe_only_overrides,
+            ensure_fp8_param_precision_defaults,
+            ensure_hopper_fp8_blockwise_fp32_scales,
+            fp8_param_dual_state_enabled,
+            fp8_param_moe_only_enabled,
+            install_te_direct_fp32_master_cast,
+        )
+        from verl.workers.qat.low_precision import bf16_layers_at_start_end
+
+        self._fp8_param_moe_only = fp8_param_moe_only_enabled(override_transformer_config)
+        self._fp8_param_dual_state = fp8_param_dual_state_enabled(override_transformer_config)
+        self._fp8_param_bf16_layers = bf16_layers_at_start_end(override_transformer_config)
+        ensure_hopper_fp8_blockwise_fp32_scales(override_transformer_config)
+        ensure_fp8_param_precision_defaults(override_transformer_config, self.model_config.hf_config)
+        if self._fp8_param_moe_only:
+            apply_fp8_param_moe_only_overrides(
+                override_transformer_config,
+                self.model_config.hf_config,
+                pipeline_size=self.engine_config.pipeline_model_parallel_size,
+                virtual_pipeline_size=self.engine_config.virtual_pipeline_model_parallel_size,
+            )
+        if bool(override_transformer_config.get("fp8")):
+            install_te_direct_fp32_master_cast(
+                enabled=bool(getattr(self.engine_config, "export_fp32_master_weights", True))
             )
         if self.is_value_model:
             # A value head cannot share weights with the vocabulary embedding. Force the HF
@@ -455,6 +491,21 @@ class MegatronEngine(BaseEngine):
             override_ddp_config["grad_reduce_in_fp32"] = not use_low_precision_main_grads
         if opt_cfg is not None and is_muon_layer_wise_config(opt_cfg):
             override_ddp_config.setdefault("use_layer_wise_param_layout", True)
+        if getattr(self, "_fp8_param_dual_state", False):
+            from verl.workers.engine.megatron.utils.fp8_param import validate_fp8_param_dual_state_compat
+
+            validate_fp8_param_dual_state_compat(
+                fp8_param_dual_state=True,
+                forward_only=bool(self.engine_config.forward_only),
+                use_distributed_optimizer=bool(self.engine_config.use_distributed_optimizer),
+                use_megatron_fsdp=bool(self.engine_config.use_megatron_fsdp),
+                is_layer_wise_optimizer=bool(opt_cfg is not None and is_muon_layer_wise_config(opt_cfg)),
+                override_ddp_config=override_ddp_config,
+                overlap_param_gather_with_optimizer_step=bool(
+                    getattr(self.engine_config, "overlap_param_gather_with_optimizer_step", False)
+                    or getattr(opt_cfg, "overlap_param_gather_with_optimizer_step", False)
+                ),
+            )
         return override_ddp_config
 
     def _build_megatron_module(self):
@@ -474,6 +525,7 @@ class MegatronEngine(BaseEngine):
             use_distributed_optimizer=self.engine_config.use_distributed_optimizer,
             use_layer_wise_distributed_optimizer=layer_wise_muon,
             use_megatron_fsdp=self.engine_config.use_megatron_fsdp,
+            fp8_param_moe_only=getattr(self, "_fp8_param_moe_only", False),
         )
         override_ddp_config = self._resolve_override_ddp_config()
 
@@ -495,9 +547,20 @@ class MegatronEngine(BaseEngine):
             load_mcore_dist_weights(module, dist_ckpt_path, is_value_model=self.is_value_model)
             self._fp32_overlay_hf_path = None
         else:
+            from verl.workers.engine.megatron.utils.fp8_param import load_hf_weights_capturing_unquantized_cpu_state
+
             allowed_mismatched_params = ["output_layer.weight"] if self.is_value_model else []
-            self.bridge.load_hf_weights(
-                module, self.model_config.local_path, allowed_mismatched_params=allowed_mismatched_params
+            capture_unquant = bool(
+                getattr(self, "_fp8_param_dual_state", False)
+                and not self.engine_config.forward_only
+                and getattr(self.engine_config, "export_fp32_master_weights", True)
+            )
+            self._pending_unquantized_cpu_sd = load_hf_weights_capturing_unquantized_cpu_state(
+                self.bridge,
+                module,
+                self.model_config.local_path,
+                allowed_mismatched_params=allowed_mismatched_params,
+                capture_unquantized=capture_unquant,
             )
             self._fp32_overlay_hf_path = getattr(self.model_config, "local_path", None)
 
@@ -546,11 +609,14 @@ class MegatronEngine(BaseEngine):
                 "model.lora.lora_plus_ratio requires optim.lr_warmup_init=0: Megatron warms every param group up "
                 "from one shared init lr, so the LoRA+ B/A ratio would not hold during warmup."
             )
-        optimizer = get_megatron_optimizer(
-            model=self.module,
-            config=optim_config_megatron,
-            lora_plus_ratio=lora_plus_ratio,
-        )
+        from verl.workers.engine.megatron.utils.fp8_param import ensure_detached_fp8_main_param_shards
+
+        with ensure_detached_fp8_main_param_shards(self.module):
+            optimizer = get_megatron_optimizer(
+                model=self.module,
+                config=optim_config_megatron,
+                lora_plus_ratio=lora_plus_ratio,
+            )
         register_megatron_training_hooks(self.module, optimizer)
         return optimizer
 
@@ -581,6 +647,7 @@ class MegatronEngine(BaseEngine):
     def initialize(self):
         self._hf_export_tasks = None
         self._optimizer_has_fp32_state = False
+        self._pending_unquantized_cpu_sd = None
         dist_ckpt_path = getattr(self.engine_config, "dist_checkpointing_path", None)
         use_dist_ckpt_init = bool(
             self.engine_config.use_dist_checkpointing and dist_ckpt_path and str(dist_ckpt_path).strip()
@@ -606,6 +673,11 @@ class MegatronEngine(BaseEngine):
                 *self._real_nvfp4_bf16_layers,
             )
 
+        if getattr(self, "_fp8_param_dual_state", False):
+            from verl.workers.engine.megatron.utils.fp8_param import finish_fp8_param_module_init
+
+            finish_fp8_param_module_init([unwrap_model(model_chunk) for model_chunk in self.module])
+
         if self._qat_enabled and not self.engine_config.forward_only:
             from verl.workers.qat.modelopt import apply_qat_to_modules
 
@@ -626,6 +698,20 @@ class MegatronEngine(BaseEngine):
 
         # For forward_only, we don't need optimizer, lr_scheduler, checkpoint_mananager
         if self.engine_config.forward_only:
+            if getattr(self, "_fp8_param_dual_state", False):
+                from verl.workers.engine.megatron.utils.fp8_param import attest_fp8_param_dual_state_runtime
+
+                start_bf16, end_bf16 = getattr(self, "_fp8_param_bf16_layers", (0, 0))
+                attest_fp8_param_dual_state_runtime(
+                    [unwrap_model(model_chunk) for model_chunk in self.module],
+                    self.tf_config,
+                    self.model_config.hf_config,
+                    fp8_param_moe_only=getattr(self, "_fp8_param_moe_only", False),
+                    optimizer=None,
+                    ddp_chunks=self.module,
+                    num_layers_at_start_in_bf16=start_bf16,
+                    num_layers_at_end_in_bf16=end_bf16,
+                )
             self.optimizer = None
             self.lr_scheduler = None
             self.to(device="cpu", model=self._is_offload_param, optimizer=False, grad=False)
@@ -633,6 +719,33 @@ class MegatronEngine(BaseEngine):
             return
 
         self.optimizer = self._build_optimizer()
+        pending_unquant_sd = getattr(self, "_pending_unquantized_cpu_sd", None)
+        if pending_unquant_sd is not None:
+            from verl.workers.engine.megatron.utils.fp8_param import sync_fp32_master_weights_to_model
+
+            self._pending_unquantized_cpu_sd = None
+            sync_fp32_master_weights_to_model(
+                self.module,
+                self.optimizer,
+                unquantized_state_dict=pending_unquant_sd,
+            )
+            del pending_unquant_sd
+            self._optimizer_has_fp32_state = True
+            self._fp32_overlay_hf_path = None
+        if getattr(self, "_fp8_param_dual_state", False):
+            from verl.workers.engine.megatron.utils.fp8_param import attest_fp8_param_dual_state_runtime
+
+            start_bf16, end_bf16 = getattr(self, "_fp8_param_bf16_layers", (0, 0))
+            attest_fp8_param_dual_state_runtime(
+                [unwrap_model(model_chunk) for model_chunk in self.module],
+                self.tf_config,
+                self.model_config.hf_config,
+                fp8_param_moe_only=getattr(self, "_fp8_param_moe_only", False),
+                optimizer=self.optimizer,
+                ddp_chunks=self.module,
+                num_layers_at_start_in_bf16=start_bf16,
+                num_layers_at_end_in_bf16=end_bf16,
+            )
         self.lr_scheduler = self._build_lr_scheduler()
 
         full_reshardable = self.engine_config.dist_ckpt_optim_fully_reshardable
@@ -649,6 +762,13 @@ class MegatronEngine(BaseEngine):
         )
 
         role = "actor" if not self.is_value_model else "critic"
+        import weakref
+
+        hf_exporter_fn = (
+            weakref.WeakMethod(self._get_hf_checkpoint_weight_exporter)
+            if role == "actor" and hasattr(self, "_get_hf_checkpoint_weight_exporter")
+            else None
+        )
 
         self.checkpoint_mananager = MegatronCheckpointManager(
             config=tmp_config,
@@ -671,6 +791,11 @@ class MegatronEngine(BaseEngine):
             provider=self.provider,
             peft_cls=self.peft_cls,
             use_megatron_fsdp=self.engine_config.use_megatron_fsdp,
+            hf_weight_exporter_fn=hf_exporter_fn,
+            capture_unquantized_on_hf_load=bool(
+                getattr(self, "_fp8_param_dual_state", False)
+                and getattr(self.engine_config, "export_fp32_master_weights", True)
+            ),
         )
 
         self.to(
@@ -719,18 +844,33 @@ class MegatronEngine(BaseEngine):
         Returns:
             grad_norm (float): The norm of the gradients before clipping or update.
         """
+        import math
+
+        from verl.workers.engine.megatron.utils.fp8_param import step_megatron_optimizer_if_finite
+
         # forward_kl_topk leaves large fp32 vocab tensors until backward ends;
         # free cached blocks before grad-norm all_reduce to reduce OOM on tight VRAM.
         if getattr(self, "_distillation_use_topk_active", False):
             get_torch_device().empty_cache()
-        update_successful, grad_norm, num_zeros_in_grad = self.optimizer.step()
+        update_successful, grad_norm, num_zeros_in_grad = step_megatron_optimizer_if_finite(self.optimizer)
 
-        if update_successful:
-            # allgather already execute in optimizer.step in new megatron
+        grad_norm_is_finite = grad_norm is not None and math.isfinite(float(grad_norm))
+        if update_successful and grad_norm_is_finite:
+            # allgather already executed in optimizer.step in new megatron
             self._optimizer_has_fp32_state = True
             self._fp32_overlay_hf_path = None
         else:
-            raise NotImplementedError("Megatron optimizer step failed. This should not happen")
+            self._skipped_nonfinite_grad_steps = int(getattr(self, "_skipped_nonfinite_grad_steps", 0)) + 1
+            logger.warning(
+                "Skipping Megatron optimizer parameter update (update_successful=%s, grad_norm=%s, "
+                "skipped_steps=%d); preserving master & model weights.",
+                update_successful,
+                grad_norm,
+                self._skipped_nonfinite_grad_steps,
+            )
+            self.optimizer_zero_grad()
+            if grad_norm is None:
+                grad_norm = float("nan")
 
         return grad_norm
 
@@ -825,7 +965,7 @@ class MegatronEngine(BaseEngine):
         """
         origin_module_device = get_megatron_module_device(self.module)
         if self._is_offload_param or origin_module_device == "cpu":
-            load_megatron_model_to_gpu(self.module, load_grad=True)
+            load_megatron_model_to_gpu(self.module, load_grad=not self._is_offload_param)
         self.checkpoint_mananager.save_checkpoint(
             local_path=local_path, hdfs_path=hdfs_path, global_step=global_step, max_ckpt_to_keep=max_ckpt_to_keep
         )
@@ -845,7 +985,7 @@ class MegatronEngine(BaseEngine):
             del_local_after_load: Whether to delete local copy after loading.
         """
         if self._is_offload_param:
-            load_megatron_model_to_gpu(self.module)
+            load_megatron_model_to_gpu(self.module, load_grad=False)
         if self._is_offload_optimizer:
             # The optimizer was offloaded right after construction. Megatron's
             # HybridDeviceOptimizer rebuilds its sub-optimizers inside
@@ -860,12 +1000,32 @@ class MegatronEngine(BaseEngine):
             local_path=local_path, hdfs_path=hdfs_path, del_local_after_load=del_local_after_load
         )
         self._hf_export_tasks = None
+        pop_unquant = getattr(self.checkpoint_mananager, "pop_loaded_unquantized_cpu_state", None)
+        loaded_unquant_sd = pop_unquant() if callable(pop_unquant) else None
         should_load_optimizer = getattr(self.checkpoint_mananager, "should_load_optimizer", False)
         should_load_model = getattr(self.checkpoint_mananager, "should_load_model", False)
         should_load_hf_model = getattr(self.checkpoint_mananager, "should_load_hf_model", False)
         should_load_dist_ckpt_model = getattr(self.checkpoint_mananager, "should_load_dist_ckpt_model", False)
         loaded_any_model = bool(should_load_model or should_load_hf_model or should_load_dist_ckpt_model)
-        if should_load_optimizer and loaded_any_model:
+        if (
+            getattr(self, "_fp8_param_dual_state", False)
+            and self.optimizer is not None
+            and (should_load_optimizer or loaded_unquant_sd is not None)
+        ):
+            from verl.workers.engine.megatron.utils.fp8_param import sync_fp32_master_weights_to_model
+
+            if should_load_optimizer:
+                sync_fp32_master_weights_to_model(self.module, self.optimizer)
+            elif loaded_unquant_sd is not None:
+                sync_fp32_master_weights_to_model(
+                    self.module,
+                    self.optimizer,
+                    unquantized_state_dict=loaded_unquant_sd,
+                )
+            loaded_unquant_sd = None
+            self._optimizer_has_fp32_state = True
+            self._fp32_overlay_hf_path = None
+        elif should_load_optimizer and loaded_any_model:
             self._optimizer_has_fp32_state = True
             self._fp32_overlay_hf_path = None
         elif should_load_optimizer:
@@ -1116,14 +1276,13 @@ class MegatronEngine(BaseEngine):
         return True
 
     def _can_export_fp32_master_weights(self) -> bool:
-        """Return True when Megatron can stream FP32 optimizer master weights instead of BF16/FP16 module params."""
+        """Return True when Megatron can stream FP32 optimizer master weights instead of low-precision module params."""
         if (
             not getattr(self.engine_config, "export_fp32_master_weights", True)
             or self.is_value_model
             or self.peft_cls is not None
             or self._qat_enabled
             or self._real_nvfp4_enabled
-            or bool(self.engine_config.override_transformer_config.get("fp8"))
             or self.engine_config.use_megatron_fsdp
             or getattr(self.bridge, "export_weight_dtype", None) == "fp8"
             or self._is_deepseek_v4_passthrough()
@@ -1139,6 +1298,46 @@ class MegatronEngine(BaseEngine):
         """Return True when rollout weight sync should stream FP32 master weights (default behavior)."""
         return self._rollout_quantizer_supports_fp32() and self._can_export_fp32_master_weights()
 
+    def _get_hf_checkpoint_weight_exporter(self):
+        if not self._can_export_fp32_master_weights():
+            return None
+        import weakref
+
+        weak_export = weakref.WeakMethod(self._export_fp32_master_hf_weights_cpu)
+        return lambda: fn() if (fn := weak_export()) is not None else iter(())
+
+    def _export_fp32_master_hf_weights_cpu(self):
+        from verl.workers.engine.megatron.utils.master_export import (
+            iter_fp32_master_conversion_tasks,
+            iter_prestep_fp32_conversion_tasks,
+            overlay_fp32_checkpoint_weights,
+        )
+
+        load_megatron_model_to_gpu(self.module, load_grad=False)
+        conversion_tasks = self._mbridge_export_tasks()
+        if self._optimizer_has_fp32_state and conversion_tasks is not None:
+            device = torch.device(get_device_name(), get_device_id())
+            conversion_tasks = iter_fp32_master_conversion_tasks(conversion_tasks, self.optimizer, device)
+            return self.bridge.export_hf_weights(
+                self.module,
+                conversion_tasks=conversion_tasks,
+                show_progress=False,
+                cpu=True,
+            )
+        if conversion_tasks is not None:
+            conversion_tasks = iter_prestep_fp32_conversion_tasks(conversion_tasks, self.optimizer)
+        per_tensor_param = self.bridge.export_hf_weights(
+            self.module,
+            conversion_tasks=conversion_tasks,
+            show_progress=False,
+            cpu=True,
+        )
+        return overlay_fp32_checkpoint_weights(
+            per_tensor_param,
+            self._fp32_overlay_hf_path,
+            allow_dtype_promotion=self.optimizer is None or conversion_tasks is None,
+        )
+
     def get_per_tensor_param(self, base_sync_done=False, **kwargs):
         peft_config = None
         non_merge_lora_sync = self.peft_cls is not None and not self.model_config.lora.get("merge", False)
@@ -1148,6 +1347,15 @@ class MegatronEngine(BaseEngine):
         # when lora adapter only, we only load adapter weights when base sync is done, otherwise load all weights
         load_megatron_model_to_gpu(self.module, load_grad=False, load_frozen_params=not adapter_only)
         use_fp32_export = not adapter_only and not non_merge_lora_sync and self._should_export_fp32_master_weights()
+        direct_fp8_block_export = False
+        if not adapter_only and not non_merge_lora_sync and getattr(self, "_fp8_param_dual_state", False):
+            from verl.workers.engine.megatron.utils.fp8_param import can_direct_export_fp8_block_to_rollout
+
+            direct_fp8_block_export = can_direct_export_fp8_block_to_rollout(
+                self._rollout_weight_quantizer,
+                fp8_param_moe_only=getattr(self, "_fp8_param_moe_only", False),
+                tf_config=getattr(self, "tf_config", None),
+            )
         conversion_tasks = None
         if adapter_only:
             export_kwargs = {}
@@ -1173,6 +1381,27 @@ class MegatronEngine(BaseEngine):
                 else:
                     export_kwargs["expand_shared_outer"] = True
             per_tensor_param = self.bridge.export_adapter_weights(self.module, **export_kwargs)
+        elif direct_fp8_block_export:
+            conversion_tasks = self.bridge._model_bridge.build_export_fp8_tasks(
+                self.bridge.hf_pretrained,
+                self.module,
+                scale_inv_suffix="_scale",
+            )
+            if use_fp32_export and conversion_tasks is not None:
+                if self._optimizer_has_fp32_state:
+                    from verl.workers.engine.megatron.utils.master_export import iter_fp32_master_conversion_tasks
+
+                    device = torch.device(get_device_name(), get_device_id())
+                    conversion_tasks = iter_fp32_master_conversion_tasks(conversion_tasks, self.optimizer, device)
+                else:
+                    from verl.workers.engine.megatron.utils.master_export import iter_prestep_fp32_conversion_tasks
+
+                    conversion_tasks = iter_prestep_fp32_conversion_tasks(conversion_tasks, self.optimizer)
+            per_tensor_param = self.bridge.export_hf_weights(
+                self.module,
+                conversion_tasks=conversion_tasks,
+                show_progress=False,
+            )
         else:
             conversion_tasks = self._mbridge_export_tasks()
             if use_fp32_export and conversion_tasks is not None:
@@ -1203,7 +1432,7 @@ class MegatronEngine(BaseEngine):
 
         if self._qat_enabled:
             per_tensor_param = ((name, tensor) for name, tensor in per_tensor_param if "_quantizer." not in name)
-        if use_fp32_export and not self._optimizer_has_fp32_state:
+        if use_fp32_export and not self._optimizer_has_fp32_state and not direct_fp8_block_export:
             from verl.workers.engine.megatron.utils.master_export import overlay_fp32_checkpoint_weights
 
             per_tensor_param = overlay_fp32_checkpoint_weights(
@@ -1250,7 +1479,9 @@ class MegatronEngine(BaseEngine):
                 if rec.param is None:
                     yield rec.megatron_name, empty, rec.spec
                     continue
-                local = rec.param.data
+                local = (
+                    rec.param.dequantize(dtype=torch.bfloat16) if hasattr(rec.param, "dequantize") else rec.param.data
+                )
                 if local.is_floating_point() and local.dtype != torch.bfloat16:
                     local = local.to(torch.bfloat16)
                 yield rec.megatron_name, local.reshape(-1), rec.spec

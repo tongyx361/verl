@@ -40,6 +40,7 @@ class OptimizerCheckpointSpec:
     transformer_config: dict[str, Any]
     chained_optimizer_count: int = 1
     overlap_param_gather_with_optimizer_step: bool = False
+    grad_reduce_in_fp32: bool = True
 
 
 def get_dynamic_pipeline_shards(layer_num: int, pp_size: int) -> list[int]:
@@ -203,6 +204,9 @@ def inspect_optimizer_dist_checkpoint(local_dir: str | Path) -> OptimizerCheckpo
         if chained_optimizer_count > 1 + int(has_expert_sub_opt):
             overlap_param_gather = True
 
+    dtype_keys = [key for key in tensor_keys if "dtype_(" in key]
+    grad_reduce_in_fp32 = any(", torch.float32)" in key for key in dtype_keys) if dtype_keys else True
+
     return OptimizerCheckpointSpec(
         optim_dist_path=optim_dist_path,
         content_metadata=content_metadata,
@@ -211,7 +215,36 @@ def inspect_optimizer_dist_checkpoint(local_dir: str | Path) -> OptimizerCheckpo
         transformer_config=transformer_config,
         chained_optimizer_count=chained_optimizer_count,
         overlap_param_gather_with_optimizer_step=overlap_param_gather,
+        grad_reduce_in_fp32=grad_reduce_in_fp32,
     )
+
+
+def _extract_fp8_conversion_config(tf: dict[str, Any]) -> dict[str, Any]:
+    """Extract FP8 primary-weight configuration saved in ``transformer_config.json``."""
+    raw_fp8 = tf.get("fp8")
+    if not raw_fp8:
+        return {"fp8": None, "fp8_recipe": None, "fp8_param": False, "fp8_param_moe_only": False, "quant_recipe": None}
+    fp8_str = str(raw_fp8).rsplit(".", 1)[-1]
+    raw_recipe = tf.get("fp8_recipe") or "blockwise"
+    fp8_recipe = str(raw_recipe).rsplit(".", 1)[-1]
+    fp8_param = bool(tf.get("fp8_param", False))
+    quant_recipe = tf.get("quant_recipe")
+    quant_recipe_has_fp8_param = False
+    if isinstance(quant_recipe, dict):
+        for cfg in (quant_recipe.get("configs") or {}).values():
+            if isinstance(cfg, dict) and bool((cfg.get("training_recipe") or {}).get("fp8_param", False)):
+                quant_recipe_has_fp8_param = True
+                break
+    fp8_param_moe_only = (not fp8_param) and quant_recipe_has_fp8_param
+    if not fp8_param and not fp8_param_moe_only:
+        return {"fp8": None, "fp8_recipe": None, "fp8_param": False, "fp8_param_moe_only": False, "quant_recipe": None}
+    return {
+        "fp8": fp8_str,
+        "fp8_recipe": fp8_recipe,
+        "fp8_param": fp8_param,
+        "fp8_param_moe_only": fp8_param_moe_only,
+        "quant_recipe": quant_recipe if isinstance(quant_recipe, dict) else None,
+    }
 
 
 def resolve_optimizer_conversion_parallelism(spec: OptimizerCheckpointSpec, world_size: int) -> dict[str, Any]:
@@ -234,6 +267,7 @@ def resolve_optimizer_conversion_parallelism(spec: OptimizerCheckpointSpec, worl
         bf16 = True
     first_stage_layers = tf.get("num_layers_in_first_pipeline_stage")
     last_stage_layers = tf.get("num_layers_in_last_pipeline_stage")
+    fp8_cfg = _extract_fp8_conversion_config(tf)
 
     min_mp_world = math.lcm(tp_size * pp_size, etp_size * ep_size * pp_size)
     is_mp_reshardable = (not spec.use_distributed_optimizer) or (
@@ -266,6 +300,7 @@ def resolve_optimizer_conversion_parallelism(spec: OptimizerCheckpointSpec, worl
             "fp16": fp16,
             "first_stage_layers": first_stage_layers,
             "last_stage_layers": last_stage_layers,
+            **fp8_cfg,
         }
 
     if tf and world_size % min_mp_world == 0:
@@ -280,6 +315,7 @@ def resolve_optimizer_conversion_parallelism(spec: OptimizerCheckpointSpec, worl
             "fp16": fp16,
             "first_stage_layers": first_stage_layers,
             "last_stage_layers": last_stage_layers,
+            **fp8_cfg,
         }
 
     return {
@@ -293,12 +329,22 @@ def resolve_optimizer_conversion_parallelism(spec: OptimizerCheckpointSpec, worl
         "fp16": fp16,
         "first_stage_layers": None,
         "last_stage_layers": None,
+        **fp8_cfg,
     }
 
 
-def _create_conversion_ddp_config(*, wrap_with_ddp: bool, use_distributed_optimizer: bool):
+def _create_conversion_ddp_config(
+    *,
+    wrap_with_ddp: bool,
+    use_distributed_optimizer: bool,
+    fp8_param_gather: bool = False,
+    grad_reduce_in_fp32: bool = True,
+):
     if not wrap_with_ddp:
         return None
+    overrides: dict[str, Any] = {"grad_reduce_in_fp32": bool(grad_reduce_in_fp32)}
+    if use_distributed_optimizer and fp8_param_gather:
+        overrides["fp8_param_gather"] = True
     try:
         from megatron.bridge.training.utils.config_utils import create_ddp_config
 
@@ -306,11 +352,15 @@ def _create_conversion_ddp_config(*, wrap_with_ddp: bool, use_distributed_optimi
             wrap_with_ddp=True,
             use_distributed_optimizer=use_distributed_optimizer,
             use_megatron_fsdp=False,
+            overrides=overrides,
         )
     except ImportError:
         from megatron.bridge.training.config import DistributedDataParallelConfig
 
-        ddp_cfg = DistributedDataParallelConfig(use_distributed_optimizer=use_distributed_optimizer)
+        ddp_kwargs: dict[str, Any] = {"use_distributed_optimizer": use_distributed_optimizer}
+        if overrides:
+            ddp_kwargs.update(overrides)
+        ddp_cfg = DistributedDataParallelConfig(**ddp_kwargs)
         ddp_cfg.finalize()
         return ddp_cfg
 
@@ -332,6 +382,12 @@ def build_conversion_model(
     use_distributed_optimizer=True,
     first_stage_layers=None,
     last_stage_layers=None,
+    fp8=None,
+    fp8_recipe=None,
+    fp8_param: bool = False,
+    fp8_param_moe_only: bool = False,
+    quant_recipe: dict[str, Any] | None = None,
+    grad_reduce_in_fp32: bool = True,
 ):
     """Use the same Bridge provider and value-head hook as the training engine.
 
@@ -379,6 +435,20 @@ def build_conversion_model(
         overrides["microbatch_group_size_per_vp_stage"] = pp_size
     if is_value_model:
         overrides["share_embeddings_and_output_weights"] = False
+    has_fp8_primary = bool(fp8 and (fp8_param or fp8_param_moe_only))
+    if has_fp8_primary:
+        from verl.workers.engine.megatron.utils.fp8_param import ensure_hopper_fp8_blockwise_fp32_scales
+
+        ensure_hopper_fp8_blockwise_fp32_scales({"fp8": fp8, "fp8_recipe": fp8_recipe or "blockwise"})
+        overrides["fp8"] = fp8
+        overrides["fp8_recipe"] = fp8_recipe or "blockwise"
+        overrides["fp8_param"] = bool(fp8_param and not fp8_param_moe_only)
+        if hasattr(provider, "moe_router_padding_for_quantization"):
+            overrides["moe_router_padding_for_quantization"] = True
+        if quant_recipe is not None:
+            from megatron.core.quantization.quant_config import RecipeConfig
+
+            overrides["quant_recipe"] = RecipeConfig.from_config_dict(quant_recipe)
     for key, value in overrides.items():
         setattr(provider, key, value)
     provider.finalize()
@@ -388,6 +458,8 @@ def build_conversion_model(
     ddp_config = _create_conversion_ddp_config(
         wrap_with_ddp=wrap_with_ddp,
         use_distributed_optimizer=use_distributed_optimizer,
+        fp8_param_gather=has_fp8_primary,
+        grad_reduce_in_fp32=grad_reduce_in_fp32,
     )
     provide_kwargs: dict[str, Any] = {
         "wrap_with_ddp": wrap_with_ddp,
@@ -397,7 +469,10 @@ def build_conversion_model(
     }
     if ddp_config is not None:
         provide_kwargs["ddp_config"] = ddp_config
-    models = provider.provide_distributed_model(**provide_kwargs)
+    from verl.workers.engine.megatron.utils.fp8_param import maybe_moe_only_fp8_param_init
+
+    with maybe_moe_only_fp8_param_init(provider, enabled=bool(has_fp8_primary and fp8_param_moe_only)):
+        models = provider.provide_distributed_model(**provide_kwargs)
     return models
 
 
@@ -428,7 +503,10 @@ def build_conversion_optimizer(
         opt_kwargs["initial_loss_scale"] = 32768.0
         opt_kwargs["min_loss_scale"] = 1.0
     opt_cfg = OptimizerConfig(**opt_kwargs)
-    return get_megatron_optimizer(config=opt_cfg, model_chunks=models)
+    from verl.workers.engine.megatron.utils.fp8_param import ensure_detached_fp8_main_param_shards
+
+    with ensure_detached_fp8_main_param_shards(models):
+        return get_megatron_optimizer(config=opt_cfg, model_chunks=models)
 
 
 def _filter_model_space_master_only(param_state: Any) -> Any:
@@ -558,6 +636,15 @@ def load_optimizer_master_weights(models, optimizer, spec: OptimizerCheckpointSp
     return populated_params
 
 
+def get_bridge_conversion_tasks(bridge, models):
+    """Build Bridge conversion tasks even when ``bridge`` was constructed via ``AutoBridge.from_hf_config``."""
+    try:
+        return bridge.get_conversion_tasks(models)
+    except ValueError:
+        model_list = models if isinstance(models, list) else [models]
+        return bridge._model_bridge.build_conversion_tasks(bridge.hf_pretrained, model_list)
+
+
 def export_fp32_master_hf_weights(
     bridge,
     models,
@@ -569,7 +656,7 @@ def export_fp32_master_hf_weights(
     from verl.workers.engine.megatron.utils.master_export import iter_fp32_master_conversion_tasks
 
     device = torch.device(get_device_name(), get_device_id())
-    tasks = bridge.get_conversion_tasks(models)
+    tasks = get_bridge_conversion_tasks(bridge, models)
     fp32_tasks = iter_fp32_master_conversion_tasks(tasks, optimizer, device)
     return bridge.export_hf_weights(models, cpu=cpu, show_progress=False, conversion_tasks=fp32_tasks)
 
