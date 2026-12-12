@@ -832,10 +832,11 @@ def test_get_ppo_ray_runtime_env_propagates_and_autoinjects_hopper_fp32_scales(m
     assert rt_env["env_vars"]["NVTE_FP8_BLOCK_SCALING_FP32_SCALES"] == "1"
     assert rt_env["env_vars"]["NVTE_TORCH_COMPILE"] == "0"
     assert rt_env["env_vars"]["CUDA_DEVICE_MAX_CONNECTIONS"] == "8"
-    assert rt_env["env_vars"]["NCCL_CUMEM_ENABLE"] == "0"
+    # Megatron workers must keep NCCL's default shared cuMem VMM pool unless explicitly overridden.
+    assert "NCCL_CUMEM_ENABLE" not in rt_env["env_vars"]
 
-    # TP > 1 or p2p CP preserves CUDA_DEVICE_MAX_CONNECTIONS=1; vllm_nccl_m2n does not force NCCL_CUMEM_ENABLE=0.
-    cfg_tp2_m2n = OmegaConf.create(
+    # TP > 1 or p2p CP preserves CUDA_DEVICE_MAX_CONNECTIONS=1.
+    cfg_tp2 = OmegaConf.create(
         {
             "actor_rollout_ref": {
                 "actor": {
@@ -846,11 +847,10 @@ def test_get_ppo_ray_runtime_env_propagates_and_autoinjects_hopper_fp32_scales(m
                         "override_transformer_config": {"fp8": "e4m3", "fp8_recipe": "blockwise"},
                     },
                 },
-                "rollout": {"checkpoint_engine": {"backend": "vllm_nccl_m2n"}},
             }
         }
     )
-    rt_env_tp2 = constants_ppo.get_ppo_ray_runtime_env(cfg_tp2_m2n)
+    rt_env_tp2 = constants_ppo.get_ppo_ray_runtime_env(cfg_tp2)
     assert rt_env_tp2["env_vars"]["CUDA_DEVICE_MAX_CONNECTIONS"] == "1"
     assert "NCCL_CUMEM_ENABLE" not in rt_env_tp2["env_vars"]
 

@@ -262,11 +262,12 @@ case "${TRAIN_BACKEND}" in
         #      collapsing cuda_dtoh_stream (d2h_event.synchronize() before ep_group all_to_all) and concurrent
         #      cp_group / ep_group NCCL streams onto 1 GPU hardware FIFO deadlocks during te_checkpoint
         #      recomputation across two CP=4 groups sharing an EP=8 node. Defaulting CUDA_DEVICE_MAX_CONNECTIONS=8
-        #      (matching megatron.bridge H100 qwen3_moe alltoall recipes) and NCCL_CUMEM_ENABLE=0 (matching
-        #      vLLM rollout servers under colocated CuMemAllocator sleep/wake) prevents single-FIFO and VMM stalls.
+        #      (matching megatron.bridge H100 qwen3_moe alltoall recipes) prevents single-FIFO stalls.
+        #      Keep NCCL_CUMEM_ENABLE unset on Megatron workers (platform_cuda.rollout_env_vars() scopes
+        #      NCCL_CUMEM_ENABLE=0 to vLLM servers); forcing NCCL_CUMEM_ENABLE=0 on multi-node Megatron
+        #      disables shared VMM pooling across WORLD/DP/CP/EP communicators (>8 GiB/GPU extra VRAM).
         if [ "${ACTOR_FP8_MODE}" != "none" ]; then
             export NVTE_TORCH_COMPILE=${NVTE_TORCH_COMPILE:-0}
-            export NCCL_CUMEM_ENABLE=${NCCL_CUMEM_ENABLE:-0}
             ACTOR_MOE_DISPATCHER=${ACTOR_MOE_DISPATCHER:-alltoall}
             ACTOR_OVERLAP_GRAD_REDUCE=${ACTOR_OVERLAP_GRAD_REDUCE:-False}
             ACTOR_HIGH_PRIORITY_A2A_STREAM=${ACTOR_HIGH_PRIORITY_A2A_STREAM:-False}

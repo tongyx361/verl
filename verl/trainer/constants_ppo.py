@@ -120,19 +120,6 @@ def _megatron_uses_multistream_a2a_without_tp(config) -> bool:
     return matched_fp8_a2a_role
 
 
-def _uses_nccl_m2n(config) -> bool:
-    """Return True if rollout weight transfer uses ``vllm_nccl_m2n`` / ``nccl_m2n`` (which requires cuMem)."""
-    if config is None:
-        return False
-    from omegaconf import OmegaConf
-
-    ckpt_backend = OmegaConf.select(config, "actor_rollout_ref.rollout.checkpoint_engine.backend", default=None)
-    wtc_backend = OmegaConf.select(
-        config, "actor_rollout_ref.rollout.engine_kwargs.vllm.weight_transfer_config.backend", default=None
-    )
-    return ckpt_backend == "vllm_nccl_m2n" or wtc_backend == "nccl_m2n"
-
-
 def _uses_torch_profiler(config) -> bool:
     """Return True if the run collects traces with the torch profiler."""
     if config is None:
@@ -249,14 +236,14 @@ def get_ppo_ray_runtime_env(config=None):
     # Hopper (SM90) blockwise FP8 must evaluate NVTE_FP8_BLOCK_SCALING_FP32_SCALES=1 before
     # Ray workers import transformer_engine so Float8BlockScaling defaults to continuous FP32 scales.
     # Also default NVTE_TORCH_COMPILE=0 before import so TE's @jit_fuser (lazy_compile) does not
-    # invoke torch._inductor cuModuleLoad mid-collective, and align NCCL_CUMEM_ENABLE=0 with
-    # platform_cuda.rollout_env_vars() so Megatron actors do not hold cross-GPU NCCL cuMem VMM
-    # handles against colocated vLLM CuMemAllocator sleep/wake cycles (unless nccl_m2n is used).
+    # invoke torch._inductor cuModuleLoad mid-collective. Do NOT force NCCL_CUMEM_ENABLE=0 job-wide:
+    # platform_cuda.rollout_env_vars() already scopes NCCL_CUMEM_ENABLE=0 to vLLM rollout servers,
+    # whereas disabling NCCL cuMem on Megatron training workers prevents shared VMM buffer pooling
+    # across multi-node communicators (WORLD/DP/CP/EP/DP_CP) and consumes >8 GiB/GPU of non-offloadable
+    # device memory, starving colocated vLLM KV-cache recommit on wake_up.
     if (_major or 0) == 9 and _uses_megatron(config) and _uses_megatron_fp8_blockwise(config):
         runtime_env["env_vars"]["NVTE_FP8_BLOCK_SCALING_FP32_SCALES"] = "1"
         runtime_env["env_vars"]["NVTE_TORCH_COMPILE"] = "0"
-        if not _uses_nccl_m2n(config):
-            runtime_env["env_vars"]["NCCL_CUMEM_ENABLE"] = "0"
     for key in list(runtime_env["env_vars"].keys()):
         if os.environ.get(key) is not None:
             runtime_env["env_vars"].pop(key, None)
