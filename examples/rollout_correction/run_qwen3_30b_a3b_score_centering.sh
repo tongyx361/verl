@@ -187,7 +187,6 @@ case "${TRAIN_BACKEND}" in
         if [ "${ACTOR_TP}" -le 1 ]; then
             ACTOR_SP_FLAG=False
         fi
-        export CUDA_DEVICE_MAX_CONNECTIONS=${CUDA_DEVICE_MAX_CONNECTIONS:-1}
         ACTOR_USE_DIST_CKPT=${ACTOR_USE_DIST_CKPT:-False}
         # Optional Native FP8 Dual-State actor training mode (default: none = BF16 working weights):
         #   - none               : Standard BF16 working weights + FP32 master weights
@@ -251,17 +250,48 @@ case "${TRAIN_BACKEND}" in
         #      Defaulting FP8 modes to MoEAlltoAllTokenDispatcher (moe_token_dispatcher_type=alltoall,
         #      matching MegatronEngine and verl's other low-precision MoE recipes) keeps 100% of CP and EP
         #      collectives on standard single-stream NCCL all_to_all_single.
+        #   3) On NVIDIA Driver 580+ with colocated vLLM (CuMemAllocator VMM peer mappings across TP=4 GPUs)
+        #      and expandable_segments=True, runtime @jit_fuser (torch._inductor cuModuleLoad) recompilations
+        #      on dynamic thd sequence lengths (bias_dropout_add_fused_train, weighted_swiglu, TE lazy_compile)
+        #      can deadlock in libcuda.so against concurrent NCCL collectives and cuKernelSetAttribute.
+        #      Replacing BDA @jit_fuser with unfused single-op add (Qwen3MoE has no linear bias and 0 dropout)
+        #      and MoE SwiGLU @jit_fuser with TE's precompiled C++ SwiGLU op (use_te_activation_func=True,
+        #      NVTE_TORCH_COMPILE=0) eliminates 100% of runtime Inductor cuModuleLoad calls with higher speed.
+        #   4) When ACTOR_TP=1 with Ulysses cp_comm_type=a2a + MoEAlltoAllTokenDispatcher (alltoall), neither
+        #      Megatron nor TE uses TP/SP async comm overlap requiring CUDA_DEVICE_MAX_CONNECTIONS=1, whereas
+        #      collapsing cuda_dtoh_stream (d2h_event.synchronize() before ep_group all_to_all) and concurrent
+        #      cp_group / ep_group NCCL streams onto 1 GPU hardware FIFO deadlocks during te_checkpoint
+        #      recomputation across two CP=4 groups sharing an EP=8 node. Defaulting CUDA_DEVICE_MAX_CONNECTIONS=8
+        #      (matching megatron.bridge H100 qwen3_moe alltoall recipes) and NCCL_CUMEM_ENABLE=0 (matching
+        #      vLLM rollout servers under colocated CuMemAllocator sleep/wake) prevents single-FIFO and VMM stalls.
         if [ "${ACTOR_FP8_MODE}" != "none" ]; then
+            export NVTE_TORCH_COMPILE=${NVTE_TORCH_COMPILE:-0}
+            export NCCL_CUMEM_ENABLE=${NCCL_CUMEM_ENABLE:-0}
             ACTOR_MOE_DISPATCHER=${ACTOR_MOE_DISPATCHER:-alltoall}
             ACTOR_OVERLAP_GRAD_REDUCE=${ACTOR_OVERLAP_GRAD_REDUCE:-False}
             ACTOR_HIGH_PRIORITY_A2A_STREAM=${ACTOR_HIGH_PRIORITY_A2A_STREAM:-False}
+            ACTOR_BIAS_ACTIVATION_FUSION=${ACTOR_BIAS_ACTIVATION_FUSION:-False}
+            ACTOR_BIAS_DROPOUT_FUSION=${ACTOR_BIAS_DROPOUT_FUSION:-False}
+            ACTOR_USE_TE_ACTIVATION_FUNC=${ACTOR_USE_TE_ACTIVATION_FUNC:-True}
             if [ "${ACTOR_CP}" -gt 1 ]; then
                 ACTOR_CP_COMM_TYPE=${ACTOR_CP_COMM_TYPE:-a2a}
             fi
+            if [ "${ACTOR_TP}" -le 1 ] && [ "${ACTOR_ETP}" -le 1 ] && [ "${ACTOR_MOE_DISPATCHER}" = "alltoall" ] && { [ "${ACTOR_CP}" -le 1 ] || [ "${ACTOR_CP_COMM_TYPE:-}" = "a2a" ]; }; then
+                export CUDA_DEVICE_MAX_CONNECTIONS=${CUDA_DEVICE_MAX_CONNECTIONS:-8}
+            else
+                export CUDA_DEVICE_MAX_CONNECTIONS=${CUDA_DEVICE_MAX_CONNECTIONS:-1}
+            fi
         else
+            export CUDA_DEVICE_MAX_CONNECTIONS=${CUDA_DEVICE_MAX_CONNECTIONS:-1}
             ACTOR_MOE_DISPATCHER=${ACTOR_MOE_DISPATCHER:-flex}
             ACTOR_OVERLAP_GRAD_REDUCE=${ACTOR_OVERLAP_GRAD_REDUCE:-True}
             ACTOR_HIGH_PRIORITY_A2A_STREAM=${ACTOR_HIGH_PRIORITY_A2A_STREAM:-True}
+            ACTOR_BIAS_ACTIVATION_FUSION=${ACTOR_BIAS_ACTIVATION_FUSION:-True}
+            ACTOR_BIAS_DROPOUT_FUSION=${ACTOR_BIAS_DROPOUT_FUSION:-True}
+            ACTOR_USE_TE_ACTIVATION_FUNC=${ACTOR_USE_TE_ACTIVATION_FUNC:-False}
+        fi
+        if [ "${ACTOR_USE_TE_ACTIVATION_FUNC}" = "True" ]; then
+            FP8_ARGS+=(++${TF}.use_te_activation_func=True)
         fi
         MOE_DISPATCHER_ARGS=(++${TF}.moe_token_dispatcher_type=${ACTOR_MOE_DISPATCHER})
         if [ "${ACTOR_MOE_DISPATCHER}" = "flex" ]; then
@@ -295,8 +325,8 @@ case "${TRAIN_BACKEND}" in
             ++${TF}.high_priority_a2a_comm_stream=${ACTOR_HIGH_PRIORITY_A2A_STREAM}
             ++${TF}.apply_rope_fusion=True
             ++${TF}.masked_softmax_fusion=True
-            ++${TF}.bias_activation_fusion=True
-            ++${TF}.bias_dropout_fusion=True
+            ++${TF}.bias_activation_fusion=${ACTOR_BIAS_ACTIVATION_FUSION}
+            ++${TF}.bias_dropout_fusion=${ACTOR_BIAS_DROPOUT_FUSION}
             ++${TF}.gradient_accumulation_fusion=True
             ++${TF}.persist_layer_norm=True
             ++${DDP}.overlap_grad_reduce=${ACTOR_OVERLAP_GRAD_REDUCE}

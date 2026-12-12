@@ -151,6 +151,7 @@ class MegatronModelMerger(BaseModelMerger):
                 fp8_param_moe_only=bool(parallel_cfg.get("fp8_param_moe_only", False)),
                 quant_recipe=parallel_cfg.get("quant_recipe"),
                 grad_reduce_in_fp32=self._optim_spec.grad_reduce_in_fp32,
+                use_te_activation_func=bool(parallel_cfg.get("use_te_activation_func", False)),
             )
             self.optimizer = build_conversion_optimizer(
                 self.models,
@@ -160,11 +161,23 @@ class MegatronModelMerger(BaseModelMerger):
                 overlap_param_gather_with_optimizer_step=self._optim_spec.overlap_param_gather_with_optimizer_step,
             )
         else:
+            tf_cfg_path = Path(config.local_dir) / "transformer_config.json"
+            saved_te_act = False
+            if tf_cfg_path.is_file():
+                try:
+                    import json
+
+                    saved_te_act = bool(
+                        json.loads(tf_cfg_path.read_text(encoding="utf-8")).get("use_te_activation_func", False)
+                    )
+                except Exception:
+                    saved_te_act = False
             self.models = build_conversion_model(
                 self.bridge,
                 self.world_size,
                 use_cpu_initialization=config.use_cpu_initialization,
                 is_value_model=config.is_value_model,
+                use_te_activation_func=saved_te_act,
             )
             self.optimizer = None
 

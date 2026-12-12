@@ -660,6 +660,10 @@ class MegatronEngine(BaseEngine):
         )
         self._fp32_overlay_hf_path = None if use_dist_ckpt_init else getattr(self.model_config, "local_path", None)
         self._build_tf_config()
+        if getattr(self, "_fp8_param_dual_state", False) or bool(getattr(getattr(self, "provider", None), "fp8", None)):
+            from verl.workers.engine.megatron.utils.fp8_param import disable_megatron_fp8_runtime_jit
+
+            disable_megatron_fp8_runtime_jit()
         _check_dcp_unsupported_features(self.engine_config, self.model_config, tf_config=self.tf_config)
 
         self.module = self._build_megatron_module()

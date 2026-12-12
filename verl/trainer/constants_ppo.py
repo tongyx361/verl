@@ -79,6 +79,60 @@ def _uses_megatron_fp8_blockwise(config) -> bool:
     return False
 
 
+def _megatron_uses_multistream_a2a_without_tp(config) -> bool:
+    """Return True when Megatron uses blockwise FP8 + alltoall MoE without TP/SP or dual-stream CP P2P.
+
+    ``CUDA_DEVICE_MAX_CONNECTIONS=1`` is only needed by Megatron/TE when ``tensor_model_parallel_size > 1``
+    (sequence-parallel / async dgrad all-reduce or ``tp_comm_overlap``) or when TE Context Parallelism uses
+    dual-stream ``AttnFuncWithCPAndKVP2P`` (``cp_comm_type='p2p'``). Conversely, when ``TP=1`` with Ulysses
+    single-stream ``cp_comm_type='a2a'`` (or ``CP=1``) and ``MoEAlltoAllTokenDispatcher`` (``alltoall``),
+    collapsing ``current_stream``, ``cuda_dtoh_stream`` (where ``d2h_event.synchronize()`` blocks the CPU
+    thread before ``ep_group`` ``all_to_all``), ``cp_group`` NCCL stream, and ``ep_group`` NCCL stream onto
+    a single GPU hardware FIFO can deadlock during ``te_checkpoint`` activation recomputation across multiple
+    ``CP`` groups sharing an ``EP`` node. Using CUDA's architectural default of 8 hardware connections avoids
+    cross-stream head-of-line blocking (matching ``megatron.bridge`` H100 ``qwen3_moe`` ``alltoall`` recipes).
+    """
+    if config is None:
+        return False
+    from omegaconf import OmegaConf
+
+    matched_fp8_a2a_role = False
+    for role in ("actor_rollout_ref.actor", "critic"):
+        if OmegaConf.select(config, f"{role}.strategy", default=None) != "megatron":
+            continue
+        meg_cfg = OmegaConf.select(config, f"{role}.megatron", default=None)
+        tf_cfg = OmegaConf.select(config, f"{role}.megatron.override_transformer_config", default=None)
+        tp_size = int(OmegaConf.select(meg_cfg, "tensor_model_parallel_size", default=1) or 1)
+        etp_size = int(OmegaConf.select(meg_cfg, "expert_tensor_parallel_size", default=1) or 1)
+        cp_size = int(OmegaConf.select(meg_cfg, "context_parallel_size", default=1) or 1)
+        tp_comm_overlap = bool(tf_cfg.get("tp_comm_overlap", False)) if tf_cfg is not None else False
+        if tp_size > 1 or etp_size > 1 or tp_comm_overlap:
+            return False
+        if tf_cfg is None or not tf_cfg.get("fp8") or str(tf_cfg.get("fp8_recipe", "") or "").lower() != "blockwise":
+            return False
+        cp_comm_type = str(tf_cfg.get("cp_comm_type", "") or "").lower()
+        if cp_size > 1 and cp_comm_type != "a2a":
+            return False
+        dispatcher = str(tf_cfg.get("moe_token_dispatcher_type", "alltoall") or "alltoall").lower()
+        if dispatcher != "alltoall":
+            return False
+        matched_fp8_a2a_role = True
+    return matched_fp8_a2a_role
+
+
+def _uses_nccl_m2n(config) -> bool:
+    """Return True if rollout weight transfer uses ``vllm_nccl_m2n`` / ``nccl_m2n`` (which requires cuMem)."""
+    if config is None:
+        return False
+    from omegaconf import OmegaConf
+
+    ckpt_backend = OmegaConf.select(config, "actor_rollout_ref.rollout.checkpoint_engine.backend", default=None)
+    wtc_backend = OmegaConf.select(
+        config, "actor_rollout_ref.rollout.engine_kwargs.vllm.weight_transfer_config.backend", default=None
+    )
+    return ckpt_backend == "vllm_nccl_m2n" or wtc_backend == "nccl_m2n"
+
+
 def _uses_torch_profiler(config) -> bool:
     """Return True if the run collects traces with the torch profiler."""
     if config is None:
@@ -182,15 +236,27 @@ def get_ppo_ray_runtime_env(config=None):
         **({"working_dir": None} if working_dir is None else {}),
     }
     # Megatron on Hopper/Ampere requires CUDA_DEVICE_MAX_CONNECTIONS=1 to serialize TP/CP stream launches
-    # in deterministic FIFO order (e.g. TE AttnFuncWithCPAndKVP2P alternating flash_attn_streams on CP>=4).
+    # in deterministic FIFO order when TP>1 or TE AttnFuncWithCPAndKVP2P (cp_comm_type='p2p') is active,
+    # whereas TP=1 blockwise FP8 with Ulysses cp_comm_type='a2a' + MoEAlltoAllTokenDispatcher requires
+    # multiple hardware queues (8) so cuda_dtoh_stream d2h_event.synchronize() cannot head-of-line block
+    # behind concurrent cp_group / ep_group NCCL streams during te_checkpoint recomputation.
     # Do NOT auto-inject NVTE_BATCH_MHA_P2P_COMM=1: TE already enables batch_p2p_comm on Hopper for CP==2,
     # whereas forcing it on CP>=4 launches ncclGroup P2P across two streams on the same ProcessGroupNCCL.
     if _is_hopper_or_ampere and _uses_megatron(config):
-        runtime_env["env_vars"]["CUDA_DEVICE_MAX_CONNECTIONS"] = "1"
+        runtime_env["env_vars"]["CUDA_DEVICE_MAX_CONNECTIONS"] = (
+            "8" if _megatron_uses_multistream_a2a_without_tp(config) else "1"
+        )
     # Hopper (SM90) blockwise FP8 must evaluate NVTE_FP8_BLOCK_SCALING_FP32_SCALES=1 before
     # Ray workers import transformer_engine so Float8BlockScaling defaults to continuous FP32 scales.
+    # Also default NVTE_TORCH_COMPILE=0 before import so TE's @jit_fuser (lazy_compile) does not
+    # invoke torch._inductor cuModuleLoad mid-collective, and align NCCL_CUMEM_ENABLE=0 with
+    # platform_cuda.rollout_env_vars() so Megatron actors do not hold cross-GPU NCCL cuMem VMM
+    # handles against colocated vLLM CuMemAllocator sleep/wake cycles (unless nccl_m2n is used).
     if (_major or 0) == 9 and _uses_megatron(config) and _uses_megatron_fp8_blockwise(config):
         runtime_env["env_vars"]["NVTE_FP8_BLOCK_SCALING_FP32_SCALES"] = "1"
+        runtime_env["env_vars"]["NVTE_TORCH_COMPILE"] = "0"
+        if not _uses_nccl_m2n(config):
+            runtime_env["env_vars"]["NCCL_CUMEM_ENABLE"] = "0"
     for key in list(runtime_env["env_vars"].keys()):
         if os.environ.get(key) is not None:
             runtime_env["env_vars"].pop(key, None)
@@ -222,10 +288,12 @@ def get_ppo_ray_runtime_env(config=None):
         "FLASH_ATTENTION_DETERMINISTIC",
         "NCCL_DETERMINISTIC",
         "NCCL_ALGO",
+        "NCCL_CUMEM_ENABLE",
         "CUDA_DEVICE_MAX_CONNECTIONS",
         "CUDA_MODULE_LOADING",
         "NVTE_BATCH_MHA_P2P_COMM",
         "NVTE_FP8_BLOCK_SCALING_FP32_SCALES",
+        "NVTE_TORCH_COMPILE",
         *BATCH_INVARIANT_ENV,
     ):
         val = os.environ.get(key)

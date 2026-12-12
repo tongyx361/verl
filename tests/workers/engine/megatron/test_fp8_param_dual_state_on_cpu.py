@@ -21,12 +21,17 @@ from types import SimpleNamespace
 
 import pytest
 
-from verl.workers.engine.megatron.models.bridge_checkpoint import _extract_fp8_conversion_config
+from verl.workers.engine.megatron.models.bridge_checkpoint import (
+    OptimizerCheckpointSpec,
+    _extract_fp8_conversion_config,
+    resolve_optimizer_conversion_parallelism,
+)
 from verl.workers.engine.megatron.utils.fp8_param import (
     apply_fp8_param_moe_only_overrides,
     attest_fp8_param_dual_state_runtime,
     build_moe_only_fp8_quant_recipe_config,
     can_direct_export_fp8_block_to_rollout,
+    disable_megatron_fp8_runtime_jit,
     ensure_fp8_param_precision_defaults,
     ensure_hopper_fp8_blockwise_fp32_scales,
     fp8_param_dual_state_enabled,
@@ -186,8 +191,10 @@ def test_score_centering_recipe_actor_fp8_mode_cli(tmp_path: Path, fp8_mode: str
     fake_bin.mkdir()
     out_file = tmp_path / "captured_args.txt"
     fake_python = fake_bin / "python3"
+    env_out_file = tmp_path / "captured_env.txt"
     fake_python.write_text(
-        f"#!/usr/bin/env bash\nprintf '%s\\n' \"$@\" > {out_file}\n",
+        f"#!/usr/bin/env bash\nprintf 'NVTE_TORCH_COMPILE=%s\\n' \"${{NVTE_TORCH_COMPILE:-UNSET}}\" > {env_out_file}\n"
+        f"printf '%s\\n' \"$@\" > {out_file}\n",
         encoding="utf-8",
     )
     fake_python.chmod(0o755)
@@ -207,18 +214,26 @@ def test_score_centering_recipe_actor_fp8_mode_cli(tmp_path: Path, fp8_mode: str
     assert not any("moe_router_padding_for_quantization=True" in a for a in args)
     if fp8_mode == "none":
         assert not any(".fp8=" in a or ".fp8_param" in a or ".cp_comm_type=" in a for a in args)
+        assert not any(".use_te_activation_func=" in a for a in args)
+        assert "++actor_rollout_ref.actor.megatron.override_transformer_config.bias_activation_fusion=True" in args
+        assert "++actor_rollout_ref.actor.megatron.override_transformer_config.bias_dropout_fusion=True" in args
         assert "++actor_rollout_ref.actor.megatron.override_ddp_config.overlap_grad_reduce=True" in args
         assert "++actor_rollout_ref.actor.megatron.override_transformer_config.moe_token_dispatcher_type=flex" in args
         assert (
             "++actor_rollout_ref.actor.megatron.override_transformer_config.moe_flex_dispatcher_backend=deepep" in args
         )
+        assert env_out_file.read_text(encoding="utf-8").strip() == "NVTE_TORCH_COMPILE=UNSET"
     else:
         assert "++actor_rollout_ref.actor.megatron.override_ddp_config.overlap_grad_reduce=False" in args
         assert "++actor_rollout_ref.actor.megatron.override_transformer_config.cp_comm_type=a2a" in args
+        assert "++actor_rollout_ref.actor.megatron.override_transformer_config.bias_activation_fusion=False" in args
+        assert "++actor_rollout_ref.actor.megatron.override_transformer_config.bias_dropout_fusion=False" in args
+        assert "++actor_rollout_ref.actor.megatron.override_transformer_config.use_te_activation_func=True" in args
         assert (
             "++actor_rollout_ref.actor.megatron.override_transformer_config.moe_token_dispatcher_type=alltoall" in args
         )
         assert not any(".moe_flex_dispatcher_backend=" in a for a in args)
+        assert env_out_file.read_text(encoding="utf-8").strip() == "NVTE_TORCH_COMPILE=0"
 
 
 def test_ensure_detached_fp8_main_param_shards_lifecycle(monkeypatch):
@@ -591,6 +606,9 @@ def test_attest_fp8_param_dual_state_runtime_enforces_exemptions(monkeypatch):
         moe_router_dtype="fp32",
         moe_token_dispatcher_type="alltoall",
         cp_comm_type="a2a",
+        bias_dropout_fusion=False,
+        bias_activation_fusion=False,
+        use_te_activation_func=True,
         num_layers=2,
     )
     hf_cfg = SimpleNamespace(num_hidden_layers=2, num_experts=2)
@@ -617,6 +635,10 @@ def test_attest_fp8_param_dual_state_runtime_enforces_exemptions(monkeypatch):
     assert summary["moe_router_dtype"] == "fp32"
     assert summary["moe_token_dispatcher_type"] == "alltoall"
     assert summary["cp_comm_type"] == "a2a"
+    assert summary["bias_dropout_fusion"] is False
+    assert summary["bias_activation_fusion"] is False
+    assert summary["use_te_activation_func"] is True
+    assert isinstance(summary["torch_dynamo_disabled"], bool)
     assert summary["grad_reduce_in_fp32"] is True
     assert summary["direct_fp32_to_fp8_cast"] is True
 
@@ -782,24 +804,64 @@ def test_get_ppo_ray_runtime_env_propagates_and_autoinjects_hopper_fp32_scales(m
     monkeypatch.setattr(constants_ppo, "_major", 9)
     monkeypatch.setattr(constants_ppo, "_is_hopper_or_ampere", True)
     monkeypatch.delenv("NVTE_FP8_BLOCK_SCALING_FP32_SCALES", raising=False)
+    monkeypatch.delenv("NVTE_TORCH_COMPILE", raising=False)
+    monkeypatch.delenv("CUDA_DEVICE_MAX_CONNECTIONS", raising=False)
+    monkeypatch.delenv("NCCL_CUMEM_ENABLE", raising=False)
 
     cfg = OmegaConf.create(
         {
             "actor_rollout_ref": {
                 "actor": {
                     "strategy": "megatron",
-                    "megatron": {"override_transformer_config": {"fp8": "e4m3", "fp8_recipe": "blockwise"}},
+                    "megatron": {
+                        "tensor_model_parallel_size": 1,
+                        "context_parallel_size": 4,
+                        "expert_model_parallel_size": 8,
+                        "override_transformer_config": {
+                            "fp8": "e4m3",
+                            "fp8_recipe": "blockwise",
+                            "cp_comm_type": "a2a",
+                            "moe_token_dispatcher_type": "alltoall",
+                        },
+                    },
                 }
             }
         }
     )
     rt_env = constants_ppo.get_ppo_ray_runtime_env(cfg)
     assert rt_env["env_vars"]["NVTE_FP8_BLOCK_SCALING_FP32_SCALES"] == "1"
+    assert rt_env["env_vars"]["NVTE_TORCH_COMPILE"] == "0"
+    assert rt_env["env_vars"]["CUDA_DEVICE_MAX_CONNECTIONS"] == "8"
+    assert rt_env["env_vars"]["NCCL_CUMEM_ENABLE"] == "0"
+
+    # TP > 1 or p2p CP preserves CUDA_DEVICE_MAX_CONNECTIONS=1; vllm_nccl_m2n does not force NCCL_CUMEM_ENABLE=0.
+    cfg_tp2_m2n = OmegaConf.create(
+        {
+            "actor_rollout_ref": {
+                "actor": {
+                    "strategy": "megatron",
+                    "megatron": {
+                        "tensor_model_parallel_size": 2,
+                        "context_parallel_size": 2,
+                        "override_transformer_config": {"fp8": "e4m3", "fp8_recipe": "blockwise"},
+                    },
+                },
+                "rollout": {"checkpoint_engine": {"backend": "vllm_nccl_m2n"}},
+            }
+        }
+    )
+    rt_env_tp2 = constants_ppo.get_ppo_ray_runtime_env(cfg_tp2_m2n)
+    assert rt_env_tp2["env_vars"]["CUDA_DEVICE_MAX_CONNECTIONS"] == "1"
+    assert "NCCL_CUMEM_ENABLE" not in rt_env_tp2["env_vars"]
 
     # Explicit shell env value is also forwarded even when config is None.
     monkeypatch.setenv("NVTE_FP8_BLOCK_SCALING_FP32_SCALES", "1")
+    monkeypatch.setenv("NVTE_TORCH_COMPILE", "1")
+    monkeypatch.setenv("NCCL_CUMEM_ENABLE", "1")
     rt_env_passthrough = constants_ppo.get_ppo_ray_runtime_env(None)
     assert rt_env_passthrough["env_vars"]["NVTE_FP8_BLOCK_SCALING_FP32_SCALES"] == "1"
+    assert rt_env_passthrough["env_vars"]["NVTE_TORCH_COMPILE"] == "1"
+    assert rt_env_passthrough["env_vars"]["NCCL_CUMEM_ENABLE"] == "1"
 
 
 def test_validate_fp8_param_dual_state_compat_rejects_unsafe_configs():
@@ -1010,3 +1072,92 @@ def test_moe_dispatcher_offload_cleanup_releases_recompute_autograd_edges_and_wo
     assert mgr_cg.token_probs.grad_fn is None
     assert mgr_cg.token_probs.data_ptr() == orig_ptr
     assert wref_cg() is None
+
+
+def test_disable_megatron_fp8_runtime_jit_disables_dynamo_and_unwraps_router(monkeypatch):
+    import os
+    import sys
+
+    import torch._dynamo
+
+    monkeypatch.setattr(torch._dynamo.config, "disable", False)
+    monkeypatch.delenv("NVTE_TORCH_COMPILE", raising=False)
+
+    def raw_apply_expert_bias(self, routing_map, padding_mask=None):
+        return ("raw", routing_map)
+
+    def compiled_wrapper(self, routing_map, padding_mask=None):
+        return ("compiled", routing_map)
+
+    compiled_wrapper.__wrapped__ = raw_apply_expert_bias  # type: ignore[attr-defined]
+    fake_router_cls = type("FakeTopKRouter", (), {"_apply_expert_bias": compiled_wrapper})
+    disabled_calls = []
+    fake_mcore_jit = SimpleNamespace(disable_jit_fuser=lambda: disabled_calls.append(True))
+    monkeypatch.setitem(sys.modules, "megatron.core.jit", fake_mcore_jit)
+    monkeypatch.setitem(
+        sys.modules, "megatron.core.transformer.moe.router", SimpleNamespace(TopKRouter=fake_router_cls)
+    )
+
+    # Opt-out env leaves Dynamo untouched.
+    monkeypatch.setenv("VERL_ENABLE_MEGATRON_FP8_DYNAMO", "1")
+    assert disable_megatron_fp8_runtime_jit() is False
+    assert torch._dynamo.config.disable is False
+
+    # Default FP8 path disables Dynamo, sets NVTE_TORCH_COMPILE=0, and unwraps TopKRouter._apply_expert_bias.
+    monkeypatch.delenv("VERL_ENABLE_MEGATRON_FP8_DYNAMO", raising=False)
+    assert disable_megatron_fp8_runtime_jit() is True
+    assert os.environ.get("NVTE_TORCH_COMPILE") == "0"
+    assert torch._dynamo.config.disable is True
+    assert fake_router_cls._apply_expert_bias is raw_apply_expert_bias
+
+
+def test_resolve_optimizer_conversion_parallelism_preserves_use_te_activation_func(tmp_path: Path):
+    spec = OptimizerCheckpointSpec(
+        optim_dist_path=tmp_path / "optimizer" / "dist_ckpt",
+        use_distributed_optimizer=True,
+        sharding_type="dp_zero_gather_scatter",
+        content_metadata={},
+        transformer_config={
+            "tensor_model_parallel_size": 1,
+            "pipeline_model_parallel_size": 1,
+            "expert_model_parallel_size": 4,
+            "expert_tensor_parallel_size": 1,
+            "use_te_activation_func": True,
+            "fp8": "e4m3",
+            "fp8_recipe": "blockwise",
+            "fp8_param": False,
+            "quant_recipe": {"configs": {"fp8_expert": {"training_recipe": {"fp8_param": True}}}},
+        },
+    )
+    resolved = resolve_optimizer_conversion_parallelism(spec, world_size=4)
+    assert resolved["use_te_activation_func"] is True
+    assert resolved["fp8_param_moe_only"] is True
+
+
+def test_tilelang_lce_kernel_binds_torch_stream_and_avoids_sm90_tma_bwd_and_addmm_tss(monkeypatch):
+    import contextlib
+    import sys
+
+    import torch
+
+    import verl.workers.kernel.linear_cross_entropy.tilelang.lce_kernel as lce_mod
+
+    entered = []
+
+    class FakeStreamCtx:
+        def __enter__(self):
+            entered.append("enter")
+
+        def __exit__(self, exc_type, exc, tb):
+            entered.append("exit")
+
+    monkeypatch.setitem(sys.modules, "tvm_ffi", SimpleNamespace(use_torch_stream=lambda: FakeStreamCtx()))
+    monkeypatch.setattr(torch.cuda, "device", lambda dev: contextlib.nullcontext())
+
+    with lce_mod._tilelang_torch_stream_context(torch.device("cpu")):
+        pass
+    assert entered == []
+
+    with lce_mod._tilelang_torch_stream_context(torch.device("cuda", 0)):
+        entered.append("body")
+    assert entered == ["enter", "body", "exit"]

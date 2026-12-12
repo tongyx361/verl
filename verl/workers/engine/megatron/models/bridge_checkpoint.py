@@ -267,6 +267,7 @@ def resolve_optimizer_conversion_parallelism(spec: OptimizerCheckpointSpec, worl
         bf16 = True
     first_stage_layers = tf.get("num_layers_in_first_pipeline_stage")
     last_stage_layers = tf.get("num_layers_in_last_pipeline_stage")
+    use_te_activation_func = bool(tf.get("use_te_activation_func", False))
     fp8_cfg = _extract_fp8_conversion_config(tf)
 
     min_mp_world = math.lcm(tp_size * pp_size, etp_size * ep_size * pp_size)
@@ -300,6 +301,7 @@ def resolve_optimizer_conversion_parallelism(spec: OptimizerCheckpointSpec, worl
             "fp16": fp16,
             "first_stage_layers": first_stage_layers,
             "last_stage_layers": last_stage_layers,
+            "use_te_activation_func": use_te_activation_func,
             **fp8_cfg,
         }
 
@@ -315,6 +317,7 @@ def resolve_optimizer_conversion_parallelism(spec: OptimizerCheckpointSpec, worl
             "fp16": fp16,
             "first_stage_layers": first_stage_layers,
             "last_stage_layers": last_stage_layers,
+            "use_te_activation_func": use_te_activation_func,
             **fp8_cfg,
         }
 
@@ -329,6 +332,7 @@ def resolve_optimizer_conversion_parallelism(spec: OptimizerCheckpointSpec, worl
         "fp16": fp16,
         "first_stage_layers": None,
         "last_stage_layers": None,
+        "use_te_activation_func": use_te_activation_func,
         **fp8_cfg,
     }
 
@@ -388,6 +392,7 @@ def build_conversion_model(
     fp8_param_moe_only: bool = False,
     quant_recipe: dict[str, Any] | None = None,
     grad_reduce_in_fp32: bool = True,
+    use_te_activation_func: bool = False,
 ):
     """Use the same Bridge provider and value-head hook as the training engine.
 
@@ -435,6 +440,9 @@ def build_conversion_model(
         overrides["microbatch_group_size_per_vp_stage"] = pp_size
     if is_value_model:
         overrides["share_embeddings_and_output_weights"] = False
+    if use_te_activation_func:
+        overrides["use_te_activation_func"] = True
+        overrides["bias_activation_fusion"] = False
     has_fp8_primary = bool(fp8 and (fp8_param or fp8_param_moe_only))
     if has_fp8_primary:
         from verl.workers.engine.megatron.utils.fp8_param import ensure_hopper_fp8_blockwise_fp32_scales

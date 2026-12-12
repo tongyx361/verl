@@ -194,6 +194,45 @@ def ensure_hopper_fp8_blockwise_fp32_scales(override_transformer_config: Mapping
         patch_te_float8_block_scaling_fp32_scales()
 
 
+def disable_megatron_fp8_runtime_jit() -> bool:
+    """Disable runtime ``torch._dynamo`` / ``@jit_fuser`` compilation inside FP8 ``MegatronEngine`` workers.
+
+    On NVIDIA Driver 580+ with colocated ``vLLM`` (``CuMemAllocator`` VMM peer mappings across ``TP`` GPUs)
+    and ``PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True``, any asynchronous mid-step ``torch._inductor``
+    Triton ``cuModuleLoad`` triggered on dynamic ``thd`` sequence lengths (e.g. Megatron's ``@jit_fuser`` on
+    ``bias_dropout_add_fused_train``, ``weighted_swiglu``, or ``TopKRouter._apply_expert_bias``, and TE's
+    ``lazy_compile`` on ``context_parallel.py`` helpers) can deadlock in ``libcuda.so`` against concurrent
+    NCCL P2P/CUMEM collectives and lazy ``cuKernelSetAttribute`` calls on sibling peer GPUs.
+
+    Scoped strictly to the ``MegatronEngine`` actor process (never affecting separate ``vLLM``/``SGLang``
+    rollout server processes). Set ``VERL_ENABLE_MEGATRON_FP8_DYNAMO=1`` to opt back into Dynamo JIT.
+    """
+    if os.environ.get("VERL_ENABLE_MEGATRON_FP8_DYNAMO", "0") == "1":
+        return False
+
+    os.environ.setdefault("NVTE_TORCH_COMPILE", "0")
+    try:
+        from megatron.core import jit as mcore_jit
+
+        mcore_jit.disable_jit_fuser()
+    except ImportError:
+        pass
+
+    try:
+        from megatron.core.transformer.moe.router import TopKRouter
+
+        raw_apply = getattr(TopKRouter._apply_expert_bias, "__wrapped__", None)
+        if callable(raw_apply):
+            TopKRouter._apply_expert_bias = raw_apply  # type: ignore[method-assign]
+    except ImportError:
+        pass
+
+    import torch._dynamo
+
+    torch._dynamo.config.disable = True
+    return True
+
+
 def _can_default_cp_comm_type_to_a2a(
     override_transformer_config: Mapping[str, Any],
     hf_config: Any,
@@ -785,6 +824,15 @@ def attest_fp8_param_dual_state_runtime(
         "cp_comm_type": getattr(tf_config, "cp_comm_type", None),
         "moe_token_dispatcher_type": getattr(tf_config, "moe_token_dispatcher_type", None),
         "moe_router_dtype": router_dtype,
+        "bias_dropout_fusion": bool(getattr(tf_config, "bias_dropout_fusion", False)),
+        "bias_activation_fusion": bool(getattr(tf_config, "bias_activation_fusion", False)),
+        "use_te_activation_func": bool(getattr(tf_config, "use_te_activation_func", False)),
+        "torch_dynamo_disabled": bool(
+            getattr(getattr(torch, "_dynamo", None), "config", None) and torch._dynamo.config.disable
+        ),
+        "cuda_device_max_connections": os.environ.get("CUDA_DEVICE_MAX_CONNECTIONS"),
+        "nccl_cumem_enable": os.environ.get("NCCL_CUMEM_ENABLE"),
+        "nvte_torch_compile": os.environ.get("NVTE_TORCH_COMPILE"),
         "attention_softmax_in_fp32": bool(getattr(tf_config, "attention_softmax_in_fp32", False)),
         "fp8_dot_product_attention": bool(getattr(tf_config, "fp8_dot_product_attention", False)),
         "fp8_output_proj": bool(getattr(tf_config, "fp8_output_proj", False)),

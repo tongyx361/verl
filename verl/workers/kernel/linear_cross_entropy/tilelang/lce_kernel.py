@@ -11,12 +11,32 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import contextlib
 import math
 from functools import lru_cache
 
 import torch
 
 from verl.utils.distributed.device import get_device_name
+
+
+@contextlib.contextmanager
+def _tilelang_torch_stream_context(device: torch.device):
+    """Bind TVM-FFI's active CUDA stream to PyTorch's current stream on ``device``.
+
+    TileLang's ``TVMFFIKernelAdapter`` installs Torch stream exchange automatically on NPU,
+    but on CUDA ``tvm_ffi`` defaults to stream 0 unless ``tvm_ffi.use_torch_stream`` is active.
+    In multithreaded PyTorch autograd (``Engine::thread_main``) or non-default CUDA streams
+    with ``CUDA_DEVICE_MAX_CONNECTIONS > 1``, launching TileLang kernels on stream 0 races
+    with PyTorch GEMMs, caching-allocator frees, and ``cudaStreamNonBlocking`` NCCL collectives.
+    """
+    if device.type == "cuda":
+        import tvm_ffi
+
+        with torch.cuda.device(device), tvm_ffi.use_torch_stream():
+            yield
+    else:
+        yield
 
 
 @lru_cache(maxsize=16)
@@ -213,89 +233,90 @@ class LinearCrossEntropy(torch.autograd.Function):
                 HAS_BIAS=has_bias,
                 HAS_SOFTCAP=has_softcap,
             )
-        mainloop(
-            hidden,
-            weight,
-            labels,
-            bias_fp32,
-            1.0 / temperature,
-            inv_softcap_val,
-            softcap_val,
-            vocab_start,
-            partial_max,
-            partial_sum,
-            partial_weighted_sum,
-            target_logits,
-        )
-
-        logprobs = torch.empty_like(target_logits)
-        entropy = torch.empty((num_tokens,), dtype=torch.float32, device=hidden.device)
-        sum_exp = torch.empty_like(entropy)
-        mean_logits = torch.empty_like(entropy)
-        if tp_world_size == 1:
-            max_logits = torch.empty_like(entropy)
-            finalize_local = backend_kernels.linear_cross_entropy_fwd_finalize_local(
-                num_splits,
-                topk,
-            )
-            finalize_local(
+        with _tilelang_torch_stream_context(hidden.device):
+            mainloop(
+                hidden,
+                weight,
+                labels,
+                bias_fp32,
+                1.0 / temperature,
+                inv_softcap_val,
+                softcap_val,
+                vocab_start,
                 partial_max,
                 partial_sum,
                 partial_weighted_sum,
                 target_logits,
-                logprobs,
-                entropy,
-                max_logits,
-                sum_exp,
-                mean_logits,
-            )
-        else:
-            local_max = torch.empty(
-                (num_tokens,),
-                dtype=torch.float32,
-                device=hidden.device,
-            )
-            local_sum = torch.empty_like(local_max)
-            local_weighted_sum = torch.empty_like(local_max)
-            local_reduce = backend_kernels.linear_cross_entropy_fwd_local_reduce(num_splits)
-            local_reduce(
-                partial_max,
-                partial_sum,
-                partial_weighted_sum,
-                local_max,
-                local_sum,
-                local_weighted_sum,
             )
 
-            global_max = local_max.clone()
-            torch.distributed.all_reduce(global_max, op=torch.distributed.ReduceOp.MAX, group=dist_process_group)
+            logprobs = torch.empty_like(target_logits)
+            entropy = torch.empty((num_tokens,), dtype=torch.float32, device=hidden.device)
+            sum_exp = torch.empty_like(entropy)
+            mean_logits = torch.empty_like(entropy)
+            if tp_world_size == 1:
+                max_logits = torch.empty_like(entropy)
+                finalize_local = backend_kernels.linear_cross_entropy_fwd_finalize_local(
+                    num_splits,
+                    topk,
+                )
+                finalize_local(
+                    partial_max,
+                    partial_sum,
+                    partial_weighted_sum,
+                    target_logits,
+                    logprobs,
+                    entropy,
+                    max_logits,
+                    sum_exp,
+                    mean_logits,
+                )
+            else:
+                local_max = torch.empty(
+                    (num_tokens,),
+                    dtype=torch.float32,
+                    device=hidden.device,
+                )
+                local_sum = torch.empty_like(local_max)
+                local_weighted_sum = torch.empty_like(local_max)
+                local_reduce = backend_kernels.linear_cross_entropy_fwd_local_reduce(num_splits)
+                local_reduce(
+                    partial_max,
+                    partial_sum,
+                    partial_weighted_sum,
+                    local_max,
+                    local_sum,
+                    local_weighted_sum,
+                )
 
-            reduced = torch.empty(
-                (num_tokens, topk + 2),
-                dtype=torch.float32,
-                device=hidden.device,
-            )
-            prepare_reduce = backend_kernels.linear_cross_entropy_fwd_prepare_reduce(topk)
-            prepare_reduce(
-                local_max,
-                global_max,
-                local_sum,
-                local_weighted_sum,
-                target_logits,
-                reduced,
-            )
-            torch.distributed.all_reduce(reduced, op=torch.distributed.ReduceOp.SUM, group=dist_process_group)
+                global_max = local_max.clone()
+                torch.distributed.all_reduce(global_max, op=torch.distributed.ReduceOp.MAX, group=dist_process_group)
 
-            finalize = backend_kernels.linear_cross_entropy_fwd_finalize(topk)
-            finalize(
-                global_max,
-                reduced,
-                logprobs,
-                entropy,
-                sum_exp,
-                mean_logits,
-            )
-            max_logits = global_max
+                reduced = torch.empty(
+                    (num_tokens, topk + 2),
+                    dtype=torch.float32,
+                    device=hidden.device,
+                )
+                prepare_reduce = backend_kernels.linear_cross_entropy_fwd_prepare_reduce(topk)
+                prepare_reduce(
+                    local_max,
+                    global_max,
+                    local_sum,
+                    local_weighted_sum,
+                    target_logits,
+                    reduced,
+                )
+                torch.distributed.all_reduce(reduced, op=torch.distributed.ReduceOp.SUM, group=dist_process_group)
+
+                finalize = backend_kernels.linear_cross_entropy_fwd_finalize(topk)
+                finalize(
+                    global_max,
+                    reduced,
+                    logprobs,
+                    entropy,
+                    sum_exp,
+                    mean_logits,
+                )
+                max_logits = global_max
 
         ctx.set_materialize_grads(False)
         ctx.save_for_backward(hidden, weight, labels, max_logits, sum_exp, mean_logits, bias_fp32)
@@ -367,7 +388,8 @@ class LinearCrossEntropy(torch.autograd.Function):
         if arch_tier == "sm100":
             block_n = 256
         elif arch_tier == "sm90":
-            block_n = 128
+            block_m, block_n, block_k = 64, 128, 64
+            num_threads, num_stages, min_blocks_per_sm = 128, 3, 1
         elif num_tokens >= 8192 and topk <= 8 and hidden.device.type != "cuda":
             block_m, block_n, block_k = 128, 256, 64
             num_threads, num_stages, min_blocks_per_sm = 256, 2, 1
@@ -394,16 +416,33 @@ class LinearCrossEntropy(torch.autograd.Function):
             device=hidden.device,
         )
         single_chunk = hidden.device.type == "cuda" and vocab_chunk >= local_vocab_size
+        use_chunk_bf16_mm = (
+            not single_chunk and hidden.device.type == "cuda" and hidden.dtype in (torch.bfloat16, torch.float16)
+        )
         if single_chunk:
             grad_hidden_2d = torch.empty_like(hidden)
+            grad_hidden_chunk = None
         else:
             grad_hidden_accum = torch.empty_like(hidden, dtype=torch.float32)
+            # Avoid mixed BF16xBF16->FP32 `torch.addmm(..., out_dtype=torch.float32)` on CUDA:
+            # cuBLASLt dispatches that signature to `cublasLtTSSMatmul`, whose shape-dependent
+            # split-K cubin lazy-load (`cuKernelSetAttribute`) can deadlock inside `libcuda.so`
+            # when peer CP/EP ranks are spinning in NVLink P2P `ncclDevKernel_SendRecv`.
+            # Standard `torch.mm` (WGMMA FP32 internal accumulation -> BF16/FP16 chunk output)
+            # plus FP32 cross-chunk accumulation avoids `cublasLtTSSMatmul` completely.
+            grad_hidden_chunk = torch.empty_like(hidden) if use_chunk_bf16_mm else None
         grad_weight = torch.empty_like(weight)
         grad_bias = (
             torch.empty((local_vocab_size,), dtype=ctx.bias_dtype, device=hidden.device) if compute_bias_grad else None
         )
 
-        use_fast_cuda_bwd = arch_tier in ("sm100", "sm90")
+        # On Hopper SM90, keep `linear_cross_entropy_fwd_mainloop_sm90` for forward, but route
+        # backward through `linear_cross_entropy_bwd_dlogits` (`cp.async` + `mma.sync`, 34 KB
+        # static-limit smem, no TMA descriptor creation or warp-specialized partial barriers).
+        # Under TileLang 0.1.15 on H100 (Driver 580 / CUDA 13), `linear_cross_entropy_bwd_dlogits_sm90`
+        # aliases `hidden_shared` with epilogue buffers in 101 KB dynamic smem and intermittently hangs
+        # on the GPU when peer CP/EP ranks concurrently spin in NVLink P2P `all_to_all`.
+        use_fast_cuda_bwd = arch_tier == "sm100"
         if use_fast_cuda_bwd:
             if has_logprobs_grad:
                 grad_logprobs_sum = grad_logprobs[:, 0].contiguous() if topk == 1 else grad_logprobs.sum(dim=-1)
@@ -446,75 +485,86 @@ class LinearCrossEntropy(torch.autograd.Function):
 
         inv_temperature = 1.0 / temperature
         dlogits_valid = dlogits
-        for vocab_offset in range(0, local_vocab_size, vocab_chunk):
-            if use_fast_cuda_bwd:
-                dlogits_kernel(
+        with _tilelang_torch_stream_context(hidden.device):
+            for vocab_offset in range(0, local_vocab_size, vocab_chunk):
+                if use_fast_cuda_bwd:
+                    dlogits_kernel(
+                        hidden,
+                        weight,
+                        labels,
+                        bias_fp32,
+                        max_logits,
+                        sum_exp,
+                        mean_logits,
+                        grad_logprobs,
+                        grad_logprobs_sum,
+                        grad_entropy,
+                        inv_temperature,
+                        inv_softcap_val,
+                        softcap_val,
+                        vocab_start,
+                        vocab_offset,
+                        dlogits,
+                    )
+                else:
+                    dlogits_kernel(
+                        hidden,
+                        weight,
+                        labels,
+                        bias_fp32,
+                        max_logits,
+                        sum_exp,
+                        mean_logits,
+                        grad_logprobs,
+                        grad_entropy,
+                        inv_temperature,
+                        inv_softcap_val,
+                        softcap_val,
+                        vocab_start,
+                        vocab_offset,
+                        dlogits,
+                    )
+
+                valid_vocab = min(vocab_chunk, local_vocab_size - vocab_offset)
+                dlogits_valid = dlogits
+                if valid_vocab != vocab_chunk:
+                    dlogits_valid = (
+                        dlogits[:, :valid_vocab]
+                        if hidden.device.type == "cuda"
+                        else dlogits[:, :valid_vocab].contiguous()
+                    )
+                weight_chunk = weight[vocab_offset : vocab_offset + valid_vocab]
+
+                if single_chunk:
+                    torch.mm(dlogits_valid, weight_chunk, out=grad_hidden_2d)
+                elif use_chunk_bf16_mm:
+                    torch.mm(dlogits_valid, weight_chunk, out=grad_hidden_chunk)
+                    if vocab_offset == 0:
+                        grad_hidden_accum.copy_(grad_hidden_chunk)
+                    else:
+                        grad_hidden_accum.add_(grad_hidden_chunk)
+                else:
+                    torch.addmm(
+                        grad_hidden_accum,
+                        dlogits_valid,
+                        weight_chunk,
+                        beta=int(vocab_offset != 0),
+                        out_dtype=torch.float32,
+                        out=grad_hidden_accum,
+                    )
+                torch.mm(
+                    dlogits_valid.T,
                     hidden,
-                    weight,
-                    labels,
-                    bias_fp32,
-                    max_logits,
-                    sum_exp,
-                    mean_logits,
-                    grad_logprobs,
-                    grad_logprobs_sum,
-                    grad_entropy,
-                    inv_temperature,
-                    inv_softcap_val,
-                    softcap_val,
-                    vocab_start,
-                    vocab_offset,
-                    dlogits,
+                    out=grad_weight[vocab_offset : vocab_offset + valid_vocab],
                 )
-            else:
-                dlogits_kernel(
-                    hidden,
-                    weight,
-                    labels,
-                    bias_fp32,
-                    max_logits,
-                    sum_exp,
-                    mean_logits,
-                    grad_logprobs,
-                    grad_entropy,
-                    inv_temperature,
-                    inv_softcap_val,
-                    softcap_val,
-                    vocab_start,
-                    vocab_offset,
-                    dlogits,
-                )
+                if grad_bias is not None:
+                    grad_bias[vocab_offset : vocab_offset + valid_vocab] = dlogits_valid.sum(
+                        dim=0, dtype=torch.float32
+                    ).to(ctx.bias_dtype)
 
-            valid_vocab = min(vocab_chunk, local_vocab_size - vocab_offset)
-            dlogits_valid = dlogits
-            if valid_vocab != vocab_chunk:
-                dlogits_valid = (
-                    dlogits[:, :valid_vocab] if hidden.device.type == "cuda" else dlogits[:, :valid_vocab].contiguous()
-                )
-            weight_chunk = weight[vocab_offset : vocab_offset + valid_vocab]
-
-            if single_chunk:
-                torch.mm(dlogits_valid, weight_chunk, out=grad_hidden_2d)
-            else:
-                torch.addmm(
-                    grad_hidden_accum,
-                    dlogits_valid,
-                    weight_chunk,
-                    beta=int(vocab_offset != 0),
-                    out_dtype=torch.float32,
-                    out=grad_hidden_accum,
-                )
-            torch.mm(
-                dlogits_valid.T,
-                hidden,
-                out=grad_weight[vocab_offset : vocab_offset + valid_vocab],
-            )
-            if grad_bias is not None:
-                grad_bias[vocab_offset : vocab_offset + valid_vocab] = dlogits_valid.sum(dim=0, dtype=torch.float32).to(
-                    ctx.bias_dtype
-                )
-
-        del dlogits, dlogits_valid
+        if hidden.device.type == "cuda":
+            torch.cuda.current_stream(hidden.device).synchronize()
+        del dlogits, dlogits_valid, grad_hidden_chunk
         if single_chunk:
             grad_hidden = grad_hidden_2d.reshape(ctx.original_hidden_shape)
         else:
