@@ -802,11 +802,18 @@ class StreamingDataloaderAsync(StreamingDataloader):
                 f"train_batch_size={train_batch_size}"
             )
 
-        # Only separate_async runs rollout concurrently with training and needs an outstanding-group cap.
-        if self.trainer_mode != "separate_async":
+        # Both async modes need an outstanding-group cap: separate_async runs rollout concurrently with
+        # training, and colocate_async with rollout.n > 1 experiences heavy-tailed partial rollouts where
+        # early-finishing sibling sessions release unfinished_session_count slots while 1-2 long-CoT
+        # stragglers hold the prompt group open across abort/resume steps. Without capping unconsumed
+        # prompt groups, session-watermark refill floods vLLM KV cache and causes 100+-step staleness.
+        if self.trainer_mode not in ("colocate_async", "separate_async"):
             self.max_outstanding_groups = None
             return
-        max_outstanding = mode_cfg.get("max_outstanding_batches", 4)
+        if "max_outstanding_batches" in mode_cfg:
+            max_outstanding = mode_cfg["max_outstanding_batches"]
+        else:
+            max_outstanding = max(4.0, watermark_batches)
         if max_outstanding is None:
             self.max_outstanding_groups = None
             return

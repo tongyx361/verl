@@ -199,23 +199,60 @@ def _refill_policy_stub(*, watermark_batches=2, max_outstanding_batches=4, thres
     return actor
 
 
+@pytest.mark.parametrize("trainer_mode", ["colocate_async", "separate_async"])
 @pytest.mark.parametrize(("max_outstanding_batches", "expected"), [(4, 32), (2.5, 20), (None, None)])
-def test_outstanding_cap_resolves_to_prompt_groups(max_outstanding_batches, expected):
-    actor = _refill_policy_stub(max_outstanding_batches=max_outstanding_batches)
+def test_outstanding_cap_resolves_to_prompt_groups(trainer_mode, max_outstanding_batches, expected):
+    actor = _refill_policy_stub(trainer_mode=trainer_mode, max_outstanding_batches=max_outstanding_batches)
     actor._init_refill_policy()
     assert actor.max_outstanding_groups == expected
 
 
-def test_colocate_async_has_no_outstanding_cap():
-    actor = _refill_policy_stub(trainer_mode="colocate_async", watermark_batches=3, max_outstanding_batches=2)
-    actor._init_refill_policy()
-    assert actor.max_outstanding_groups is None
-
-
-def test_outstanding_cap_must_cover_watermark():
-    actor = _refill_policy_stub(watermark_batches=3, max_outstanding_batches=2)
+@pytest.mark.parametrize("trainer_mode", ["colocate_async", "separate_async"])
+def test_outstanding_cap_must_cover_watermark(trainer_mode):
+    actor = _refill_policy_stub(trainer_mode=trainer_mode, watermark_batches=3, max_outstanding_batches=2)
     with pytest.raises(ValueError, match="must be >= watermark_batches"):
         actor._init_refill_policy()
+
+
+def test_colocate_async_straggler_sessions_cannot_flood_beyond_outstanding_cap():
+    """Regression test: when n=16 groups have 15/16 finished sessions and 1 long-CoT straggler,
+    session-watermark credit alone would dispatch unbounded extra prompt groups; colocate_async's
+    max_outstanding_groups cap must bound total unconsumed groups."""
+    actor = _refill_policy_stub(trainer_mode="colocate_async", watermark_batches=4, max_outstanding_batches=4)
+    actor.config.data.train_batch_size = 32
+    actor.config.actor_rollout_ref.rollout.n = 16
+    actor._init_refill_policy()
+    assert actor.watermark_sessions == 2048
+    assert actor.max_outstanding_groups == 128
+
+    # 128 running groups each with 15/16 completed sessions occupy only 128 unfinished session slots
+    # (leaving 1920 session slots free under watermark_sessions=2048 -> 120 extra groups if uncapped!).
+    replay = _replay_state(running={f"uid{i}" for i in range(128)})
+    finished_sessions = defaultdict(set)
+    finished_sessions["train"] = {
+        streaming_module.tq_schema.session_key(f"uid{i}", s) for i in range(128) for s in range(15)
+    }
+    _stub_methods(
+        actor,
+        pending_keys=replay.pending_keys,
+        running_keys=replay.running_keys,
+        finished_keys=replay.finished_keys,
+        failure_keys=replay.failure_keys,
+        finished_session_keys=finished_sessions,
+        failure_session_keys=defaultdict(set),
+    )
+    submitted = []
+    actor._refill_exact = lambda n: submitted.append(n) or n
+
+    assert actor.unfinished_session_count("train", 16) == 128
+    assert actor._refill_to_watermark() == 0
+    assert submitted == []
+
+    # Once sample(32) consumes 32 groups (96 left), refill dispatches at most 32 replacement groups.
+    for i in range(32):
+        actor.running_keys["train"].remove(f"uid{i}")
+    assert actor._refill_to_watermark() == 32
+    assert submitted == [32]
 
 
 def _gen_batch_config(trainer_mode, gen_batch_size, *, dapo=False, refill_failed=False):

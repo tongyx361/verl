@@ -142,6 +142,11 @@ ROLLOUT_QUANT_MOE_ACTIVATION=${ROLLOUT_QUANT_MOE_ACTIVATION:-null}
 ROLLOUT_KV_CACHE_DTYPE=${ROLLOUT_KV_CACHE_DTYPE:-auto}
 
 WATERMARK_BATCHES=${WATERMARK_BATCHES:-${NUM_WARMUP_BATCHES:-4}}
+# Cap dispatched-but-unconsumed prompt groups (in-flight + finished awaiting sample) in train batches so
+# heavy-tailed long-CoT straggler sessions (rollout.n=16) cannot trigger unbounded session-watermark prompt
+# flooding and 100+-step off-policy staleness. Defaults to WATERMARK_BATCHES (=4 -> 128 groups at batch_size=32,
+# matching ReplayBuffer's 4-batch steady-state pool).
+MAX_OUTSTANDING_BATCHES=${MAX_OUTSTANDING_BATCHES:-${WATERMARK_BATCHES}}
 MAX_OFF_POLICY_THRESHOLD=${MAX_OFF_POLICY_THRESHOLD:-null}
 REWARD_PRESET=${REWARD_PRESET:-math_dapo}
 # Reward assigned by EOSNaiveRewardManager when valid_response_ids does not end on a native EOS token
@@ -195,7 +200,16 @@ case "${TRAIN_BACKEND}" in
         #   - full_fp8_bf16_param: Stock FP8 blockwise compute with BF16 working weights (fp8_param=False)
         ACTOR_FP8_MODE=${ACTOR_FP8_MODE:-none}
         ACTOR_EXPORT_FP32_MASTER_WEIGHTS=${ACTOR_EXPORT_FP32_MASTER_WEIGHTS:-}
-        PPO_MAX_TOKEN_LEN_PER_GPU=${PPO_MAX_TOKEN_LEN_PER_GPU:-32768}
+        if [ "${ACTOR_FP8_MODE}" != "none" ]; then
+            # With ACTOR_CP=4, dynamic microbatching packs PPO_MAX_TOKEN_LEN_PER_GPU * ACTOR_CP tokens per
+            # microbatch (16384 * 4 = 65536 tokens = 2x MAX_MODEL_LEN). Keeping per-GPU tokens at 16384
+            # halves peak TEGroupedMLP + Fp8Padding/Fp8Unpadding backward-recompute transient allocations
+            # under MoE routing imbalance on 80 GiB H100s without changing seq-mean-token-sum-norm gradients.
+            DEFAULT_PPO_MAX_TOKEN_LEN_PER_GPU=16384
+        else
+            DEFAULT_PPO_MAX_TOKEN_LEN_PER_GPU=${MAX_MODEL_LEN}
+        fi
+        PPO_MAX_TOKEN_LEN_PER_GPU=${PPO_MAX_TOKEN_LEN_PER_GPU:-${DEFAULT_PPO_MAX_TOKEN_LEN_PER_GPU}}
         UV_BACKEND_EXTRA=megatron
         TF=actor_rollout_ref.actor.megatron.override_transformer_config
         DDP=actor_rollout_ref.actor.megatron.override_ddp_config
@@ -472,6 +486,7 @@ TRAINER=(
     trainer.use_v1=True
     trainer.v1.trainer_mode=colocate_async
     trainer.v1.colocate_async.watermark_batches=${WATERMARK_BATCHES}
+    trainer.v1.colocate_async.max_outstanding_batches=${MAX_OUTSTANDING_BATCHES}
     trainer.v1.sampler.max_off_policy_threshold=${MAX_OFF_POLICY_THRESHOLD}
     trainer.balance_batch=True
     trainer.critic_warmup=0
