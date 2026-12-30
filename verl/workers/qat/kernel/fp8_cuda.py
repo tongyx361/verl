@@ -45,9 +45,12 @@ def _round_up_to_power_of_two(value):
     return T.reinterpret((ceil_exponent + 127) << 23, "float32")
 
 
-def _fp8_scale(amax, use_e8m0_scale: bool):
-    """Match DeepSeek-V4's FP8 scale recipe."""
-    scale = T.max(amax, 1e-4) * (1.0 / 448.0)
+def _fp8_scale(amax, use_e8m0_scale: bool, e8m0_guard_band: float = 0.0):
+    """Match DeepSeek-V4's FP8 scale recipe with an optional E8M0 boundary guard band."""
+    if use_e8m0_scale and e8m0_guard_band != 0.0:
+        scale = T.max(amax * (1.0 / (448.0 * (1.0 + e8m0_guard_band))), 1e-4 * (1.0 / 448.0))
+    else:
+        scale = T.max(amax, 1e-4) * (1.0 / 448.0)
     if use_e8m0_scale:
         scale = _round_up_to_power_of_two(scale)
     return scale
@@ -61,6 +64,7 @@ def _build_row_quant_kernel(
     scale_dtype: str,
     use_e8m0_scale: bool,
     dequant: bool,
+    e8m0_guard_band: float = 0.0,
 ):
     """Compile and cache row-wise quantization with several independent rows per CTA."""
     rows = T.dynamic("rows")
@@ -85,7 +89,7 @@ def _build_row_quant_kernel(
             T.copy(X[pid_m * cta_rows, pid_n * block_cols], x_shared, disable_tma=True)
             T.reduce_absmax(x_shared, amax_rows, dim=1)
             for i in T.Parallel(cta_rows):
-                scale_local[i] = _fp8_scale(amax_rows[i], use_e8m0_scale)
+                scale_local[i] = _fp8_scale(amax_rows[i], use_e8m0_scale, e8m0_guard_band)
             T.copy(scale_local, scale_shared, disable_tma=True)
 
             for i, j in T.Parallel(cta_rows, block_cols):
@@ -111,9 +115,12 @@ def row_quant_kernel(
     scale_dtype: str,
     scale_fmt: ScaleFormat | None,
     dequant: bool,
+    e8m0_guard_band: float = 0.0,
 ):
     """Return a callable executing CUDA row-wise FP8 quantization."""
-    return _build_row_quant_kernel(cols, block_cols, in_dtype, scale_dtype, scale_fmt is not None, dequant)
+    return _build_row_quant_kernel(
+        cols, block_cols, in_dtype, scale_dtype, scale_fmt is not None, dequant, e8m0_guard_band
+    )
 
 
 @tilelang.jit(pass_configs=pass_configs)
@@ -125,6 +132,7 @@ def _build_block_quant_kernel(
     scale_dtype: str,
     use_e8m0_scale: bool,
     dequant: bool,
+    e8m0_guard_band: float = 0.0,
 ):
     """Compile and cache two-dimensional quantization with one independently scaled block per CTA."""
     rows = T.dynamic("rows")
@@ -149,7 +157,7 @@ def _build_block_quant_kernel(
             T.copy(X[pid_m * block_rows, pid_n * block_cols], x_shared, disable_tma=True)
             T.reduce_absmax(x_shared, amax_rows, dim=1)
             T.reduce_absmax(amax_rows, scale_local, dim=0)
-            scale_local[0] = _fp8_scale(scale_local[0], use_e8m0_scale)
+            scale_local[0] = _fp8_scale(scale_local[0], use_e8m0_scale, e8m0_guard_band)
             T.copy(scale_local, scale_shared, disable_tma=True)
 
             for i, j in T.Parallel(block_rows, block_cols):
@@ -174,10 +182,11 @@ def block_quant_kernel(
     scale_dtype: str,
     scale_fmt: ScaleFormat | None,
     dequant: bool,
+    e8m0_guard_band: float = 0.0,
 ):
     """Return a callable executing CUDA 2D block FP8 quantization."""
     return _build_block_quant_kernel(
-        cols, block_rows, block_cols, in_dtype, scale_dtype, scale_fmt is not None, dequant
+        cols, block_rows, block_cols, in_dtype, scale_dtype, scale_fmt is not None, dequant, e8m0_guard_band
     )
 
 
@@ -189,6 +198,7 @@ def _build_grouped_row_fake_quant_kernel(
     block_cols: int,
     in_dtype: str,
     use_e8m0_scale: bool,
+    e8m0_guard_band: float = 0.0,
 ):
     """Compile and cache row-wise QDQ over independently allocated expert matrices."""
     scale_cols = cols // block_cols
@@ -215,7 +225,7 @@ def _build_grouped_row_fake_quant_kernel(
             T.copy(X[pid_m * cta_rows, pid_n * block_cols], x_shared, disable_tma=True)
             T.reduce_absmax(x_shared, amax_rows, dim=1)
             for i in T.Parallel(cta_rows):
-                scale_local[i] = _fp8_scale(amax_rows[i], use_e8m0_scale)
+                scale_local[i] = _fp8_scale(amax_rows[i], use_e8m0_scale, e8m0_guard_band)
             T.copy(scale_local, scale_shared, disable_tma=True)
 
             for i, j in T.Parallel(cta_rows, block_cols):
@@ -238,9 +248,12 @@ def grouped_row_fake_quant_kernel(
     block_cols: int,
     in_dtype: str,
     scale_fmt: ScaleFormat | None,
+    e8m0_guard_band: float = 0.0,
 ):
     """Return a callable executing grouped row-wise QDQ on CUDA."""
-    return _build_grouped_row_fake_quant_kernel(num_groups, rows, cols, block_cols, in_dtype, scale_fmt is not None)
+    return _build_grouped_row_fake_quant_kernel(
+        num_groups, rows, cols, block_cols, in_dtype, scale_fmt is not None, e8m0_guard_band
+    )
 
 
 @tilelang.jit(pass_configs=pass_configs)
@@ -252,6 +265,7 @@ def _build_grouped_block_fake_quant_kernel(
     block_cols: int,
     in_dtype: str,
     use_e8m0_scale: bool,
+    e8m0_guard_band: float = 0.0,
 ):
     """Compile and cache 2D block QDQ over independently allocated expert matrices."""
     scale_rows = rows // block_rows
@@ -274,7 +288,7 @@ def _build_grouped_block_fake_quant_kernel(
             T.copy(X[pid_m * block_rows, pid_n * block_cols], x_shared, disable_tma=True)
             T.reduce_absmax(x_shared, amax_rows, dim=1)
             T.reduce_absmax(amax_rows, scale_local, dim=0)
-            scale_local[0] = _fp8_scale(scale_local[0], use_e8m0_scale)
+            scale_local[0] = _fp8_scale(scale_local[0], use_e8m0_scale, e8m0_guard_band)
             T.copy(scale_local, scale_shared, disable_tma=True)
 
             for i, j in T.Parallel(block_rows, block_cols):
@@ -298,8 +312,9 @@ def grouped_block_fake_quant_kernel(
     block_cols: int,
     in_dtype: str,
     scale_fmt: ScaleFormat | None,
+    e8m0_guard_band: float = 0.0,
 ):
     """Return a callable executing grouped 2D block QDQ on CUDA."""
     return _build_grouped_block_fake_quant_kernel(
-        num_groups, rows, cols, block_rows, block_cols, in_dtype, scale_fmt is not None
+        num_groups, rows, cols, block_rows, block_cols, in_dtype, scale_fmt is not None, e8m0_guard_band
     )

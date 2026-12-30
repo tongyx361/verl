@@ -215,3 +215,27 @@ def test_fp8_grouped_fake_quant_matches_fp8_quant(dtype, block_shape, shape, sca
     )
 
     assert torch.equal(actual, expected)
+
+
+def test_fp8_quant_e8m0_guard_band_suppresses_cliff_jump():
+    row_inside = torch.linspace(-10.0, 10.0, 32, device=DEVICE_NAME, dtype=torch.float32)
+    row_inside[0] = 448.2  # < 448 * (1 + 1e-3) = 448.448 -> scale stays 1.0
+    row_outside = row_inside.clone()
+    row_outside[0] = 449.0  # > 448.448 -> scale advances to 2.0
+    x = torch.stack([row_inside, row_outside])
+
+    _, s_default = fp8_quant(x, (1, 32), scale_dtype=torch.float8_e8m0fnu, scale_fmt="e8m0")
+    q_guard, s_guard = fp8_quant(
+        x,
+        (1, 32),
+        scale_dtype=torch.float8_e8m0fnu,
+        scale_fmt="e8m0",
+        e8m0_guard_band=1e-3,
+    )
+    dq_guard = fp8_quant(x, (1, 32), scale_fmt="e8m0", dequant=True, e8m0_guard_band=1e-3)
+    grouped = fp8_grouped_fake_quant((x, x), (1, 32), scale_fmt="e8m0", e8m0_guard_band=1e-3)
+
+    assert torch.equal(_e8m0_to_float(s_default), torch.tensor([[2.0], [2.0]], device=DEVICE_NAME))
+    assert torch.equal(_e8m0_to_float(s_guard), torch.tensor([[1.0], [2.0]], device=DEVICE_NAME))
+    assert torch.equal(grouped, torch.stack((dq_guard, dq_guard), dim=0))
+    assert q_guard.dtype == torch.float8_e4m3fn

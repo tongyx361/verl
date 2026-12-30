@@ -94,6 +94,7 @@ actor_rollout_ref:
         ignore_patterns:
         - lm_head
         - '*mlp.gate'
+        e8m0_guard_band: 0.0
     _target_: verl.workers.config.McoreActorConfig
     rollout_n: ${oc.select:actor_rollout_ref.rollout.n,1}
     strategy: megatron
@@ -302,6 +303,7 @@ actor_rollout_ref:
         ignore_patterns:
         - lm_head
         - '*mlp.gate'
+        e8m0_guard_band: 0.0
     _target_: verl.workers.config.McoreActorConfig
     entropy_from_logits_with_chunking: ${oc.select:actor_rollout_ref.actor.entropy_from_logits_with_chunking,False}
     entropy_from_logits_chunk_size: ${oc.select:actor_rollout_ref.actor.entropy_from_logits_chunk_size,2048}
@@ -452,6 +454,7 @@ actor_rollout_ref:
       moe_activation: null
       ignore: []
       config_file: null
+      e8m0_guard_band: 0.0
     mtp: ${oc.select:actor_rollout_ref.model.mtp, null}
     disaggregation:
       enabled: false
@@ -680,6 +683,7 @@ critic:
       ignore_patterns:
       - lm_head
       - '*mlp.gate'
+      e8m0_guard_band: 0.0
   _target_: verl.workers.config.McoreCriticConfig
   rollout_n: ${oc.select:actor_rollout_ref.rollout.n,1}
   strategy: megatron
@@ -924,6 +928,7 @@ reward:
         moe_activation: null
         ignore: []
         config_file: null
+        e8m0_guard_band: 0.0
       mtp: null
       disaggregation:
         enabled: false

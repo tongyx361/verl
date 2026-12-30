@@ -198,6 +198,13 @@ class RolloutQuantizationConfig(BaseConfig):
     ignore: list[str] = field(default_factory=list)
     # compressed-tensors quantization_config JSON, used as is; exclusive with the fields above.
     config_file: Optional[str] = None
+    # Relative boundary guard band in [0.0, 1.0) before upward E8M0 weight-scale rounding for MXFP4/MXFP8 export.
+    e8m0_guard_band: float = 0.0
+
+    def __post_init__(self) -> None:
+        from verl.workers.qat.kernel.e8m0 import validate_e8m0_guard_band
+
+        object.__setattr__(self, "e8m0_guard_band", validate_e8m0_guard_band(self.e8m0_guard_band))
 
     @property
     def enabled(self) -> bool:

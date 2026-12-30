@@ -16,9 +16,9 @@
 
 import torch
 
-__all__ = ["MXFP4_GROUP_SIZE", "fp4_grouped_fake_quant", "fp4_quant"]
+from .e8m0 import MXFP4_GROUP_SIZE, validate_e8m0_guard_band
 
-MXFP4_GROUP_SIZE = 32
+__all__ = ["MXFP4_GROUP_SIZE", "fp4_grouped_fake_quant", "fp4_quant"]
 
 _TORCH_TO_TILELANG_DTYPE = {
     torch.bfloat16: "bfloat16",
@@ -50,8 +50,13 @@ def _get_backend_kernels(device_type: str):
     raise ValueError(f"Unsupported device type: {device_type}")
 
 
-def fp4_grouped_fake_quant(tensors: tuple[torch.Tensor, ...]) -> torch.Tensor:
+def fp4_grouped_fake_quant(
+    tensors: tuple[torch.Tensor, ...],
+    *,
+    e8m0_guard_band: float = 0.0,
+) -> torch.Tensor:
     """Fake-quantize separate expert matrices without first stacking their inputs."""
+    guard = validate_e8m0_guard_band(e8m0_guard_band)
     if not tensors:
         raise ValueError("fp4_grouped_fake_quant expects at least one tensor")
     first = tensors[0]
@@ -85,6 +90,7 @@ def fp4_grouped_fake_quant(tensors: tuple[torch.Tensor, ...]) -> torch.Tensor:
         rows,
         cols,
         _TORCH_TO_TILELANG_DTYPE[first.dtype],
+        guard,
     )
     kernel(pointer_table, output)
     return output
@@ -94,6 +100,7 @@ def fp4_quant(
     x: torch.Tensor,
     *,
     dequant: bool = False,
+    e8m0_guard_band: float = 0.0,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Quantize the last dimension using the MXFP4 1x32 recipe.
 
@@ -102,6 +109,7 @@ def fp4_quant(
     E8M0 scale. With ``dequant=True``, the kernel returns the fused QDQ result
     in the input dtype for use with a straight-through estimator.
     """
+    guard = validate_e8m0_guard_band(e8m0_guard_band)
     if x.ndim < 1:
         raise ValueError("fp4_quant expects at least one dimension")
     if x.device.type not in ("cuda", "npu"):
@@ -127,6 +135,7 @@ def fp4_quant(
         cols,
         _TORCH_TO_TILELANG_DTYPE[x.dtype],
         dequant,
+        guard,
     )
     kernel(
         x.view(-1, cols),

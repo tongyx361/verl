@@ -1,6 +1,6 @@
 # MXFP4 MoE QAT on Blackwell
 
-Last updated: 11/06/2026
+Last updated: 12/30/2026
 
 MXFP4 is the OCP microscaling FP4 format: E2M1 elements with one E8M0 scale per 32-element block. In verl it covers
 the routed experts of MoE models. The rollout serves MXFP4 expert weights, quantized on the trainer side, and
@@ -26,11 +26,13 @@ in [Low-Precision Rollout and Quantization-Aware Training](qat.md). For MXFP8 en
 actor_rollout_ref.rollout.quantization:
   linear: null
   moe: MXFP4
+  e8m0_guard_band: 0.0   # optional: e.g. 1e-3 to suppress 2x E8M0 scale jumps at 6 * 2^k boundaries
 
 # optional: MXFP4 QAT on the routed experts
 actor_rollout_ref.actor.megatron.qat:
   enable: True
   mode: mxfp4        # mxfp4_mxfp8 also trains the dense layers with MXFP8 QAT (vLLM: linear: MXFP8)
+  e8m0_guard_band: 0.0   # must match rollout.quantization.e8m0_guard_band when QAT is enabled
 ```
 
 Notes:
@@ -44,6 +46,7 @@ Notes:
   grouped expert linears included, so tensor and expert parallelism can be combined. All expert weights of a grouped
   linear are fake-quantized in one kernel launch.
 - QAT and Transformer Engine FP8 training are mutually exclusive; the engine refuses the combination.
+- Setting `e8m0_guard_band` (for example `1e-3`, default `0.0`) computes weight scales as `2 ** ceil(log2(amax / (6 * (1 + e8m0_guard_band))))` while clamping normalized values to `[-6, 6]`, suppressing `2x` upward E8M0 scale jumps when small-LR updates nudge lattice-aligned weights slightly past `6 * 2^k`. When QAT is enabled, `actor.megatron.qat.e8m0_guard_band` and `rollout.quantization.e8m0_guard_band` must match so QAT and exported rollout weights stay bit-exact.
 
 ## Example: Qwen3-30B-A3B on DAPO-Math-17k
 

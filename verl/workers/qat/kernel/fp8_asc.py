@@ -76,9 +76,12 @@ def _select_row_tile_groups(block_cols: int, in_bytes: int, out_bytes: int, in_p
     return block_groups, dma_aligned
 
 
-def _fp8_scale_and_e8m0(amax, use_e8m0_scale: bool):
+def _fp8_scale_and_e8m0(amax, use_e8m0_scale: bool, e8m0_guard_band: float = 0.0):
     """Match DeepSeek-V4's FP8 scale recipe and return (fp32_scale, e8m0_byte)."""
-    raw_scale = T.max(amax, _MIN_AMAX) * (1.0 / _FP8_MAX)
+    if use_e8m0_scale and e8m0_guard_band != 0.0:
+        raw_scale = T.max(amax * (1.0 / (_FP8_MAX * (1.0 + e8m0_guard_band))), _MIN_AMAX * (1.0 / _FP8_MAX))
+    else:
+        raw_scale = T.max(amax, _MIN_AMAX) * (1.0 / _FP8_MAX)
     if use_e8m0_scale:
         bits = T.reinterpret(raw_scale, _UINT32)
         exponent = (bits >> 23) & 0xFF
@@ -98,6 +101,7 @@ def _build_row_quant_kernel(
     use_e8m0_scale: bool,
     dequant: bool,
     num_cores: int,
+    e8m0_guard_band: float = 0.0,
 ):
     """Compile and cache row-wise FP8 quantization on Ascend vector cores."""
     rows = T.dynamic("rows")
@@ -149,7 +153,7 @@ def _build_row_quant_kernel(
                                 amax = T.alloc_var(_FP32, init=0.0)
                                 for j in range(block_cols):
                                     amax = T.max(amax, T.abs(T.Cast(_FP32, x_ub[i, j])))
-                                scale, e8m0 = _fp8_scale_and_e8m0(amax, use_e8m0_scale)
+                                scale, e8m0 = _fp8_scale_and_e8m0(amax, use_e8m0_scale, e8m0_guard_band)
                                 s_val = e8m0 if is_e8m0 else scale
                                 if s_dma_aligned:
                                     s_ub[i] = s_val
@@ -182,7 +186,7 @@ def _build_row_quant_kernel(
                                     amax = T.alloc_var(_FP32, init=0.0)
                                     for j in range(block_cols):
                                         amax = T.max(amax, T.abs(T.Cast(_FP32, X[row, col_base + j])))
-                                    scale, e8m0 = _fp8_scale_and_e8m0(amax, use_e8m0_scale)
+                                    scale, e8m0 = _fp8_scale_and_e8m0(amax, use_e8m0_scale, e8m0_guard_band)
                                     if is_e8m0:
                                         s_u8[row, col_group] = e8m0
                                     else:
@@ -211,10 +215,11 @@ def row_quant_kernel(
     scale_dtype: str,
     scale_fmt: ScaleFormat | None,
     dequant: bool,
+    e8m0_guard_band: float = 0.0,
 ):
     """Return a callable executing Ascend row-wise FP8 quantization."""
     return _build_row_quant_kernel(
-        cols, block_cols, in_dtype, scale_dtype, scale_fmt is not None, dequant, _num_vector_cores()
+        cols, block_cols, in_dtype, scale_dtype, scale_fmt is not None, dequant, _num_vector_cores(), e8m0_guard_band
     )
 
 
@@ -228,6 +233,7 @@ def _build_block_quant_kernel(
     use_e8m0_scale: bool,
     dequant: bool,
     num_cores: int,
+    e8m0_guard_band: float = 0.0,
 ):
     """Compile and cache 2D block FP8 quantization on Ascend vector cores."""
     rows = T.dynamic("rows")
@@ -280,7 +286,7 @@ def _build_block_quant_kernel(
                         amax_frag = T.alloc_fragment((1,), _FP32)
                         T.finalize_reducer(acc, amax_frag)
                         if T.get_thread_binding() == 0:
-                            scale, e8m0 = _fp8_scale_and_e8m0(amax_frag[0], use_e8m0_scale)
+                            scale, e8m0 = _fp8_scale_and_e8m0(amax_frag[0], use_e8m0_scale, e8m0_guard_band)
                             scale_ub[0] = scale
                             if is_e8m0:
                                 e8m0_ub[0] = e8m0
@@ -310,7 +316,7 @@ def _build_block_quant_kernel(
                         amax_frag = T.alloc_fragment((1,), _FP32)
                         T.finalize_reducer(acc, amax_frag)
                         if T.get_thread_binding() == 0:
-                            scale, e8m0 = _fp8_scale_and_e8m0(amax_frag[0], use_e8m0_scale)
+                            scale, e8m0 = _fp8_scale_and_e8m0(amax_frag[0], use_e8m0_scale, e8m0_guard_band)
                             scale_ub[0] = scale
                             if is_e8m0:
                                 e8m0_ub[0] = e8m0
@@ -350,10 +356,19 @@ def block_quant_kernel(
     scale_dtype: str,
     scale_fmt: ScaleFormat | None,
     dequant: bool,
+    e8m0_guard_band: float = 0.0,
 ):
     """Return a callable executing Ascend 2D block FP8 quantization."""
     return _build_block_quant_kernel(
-        cols, block_rows, block_cols, in_dtype, scale_dtype, scale_fmt is not None, dequant, _num_vector_cores()
+        cols,
+        block_rows,
+        block_cols,
+        in_dtype,
+        scale_dtype,
+        scale_fmt is not None,
+        dequant,
+        _num_vector_cores(),
+        e8m0_guard_band,
     )
 
 
@@ -366,6 +381,7 @@ def _build_grouped_row_fake_quant_kernel(
     in_dtype: str,
     use_e8m0_scale: bool,
     num_cores: int,
+    e8m0_guard_band: float = 0.0,
 ):
     """Compile and cache row-wise QDQ over expert matrices on Ascend."""
     scale_cols = cols // block_cols
@@ -398,7 +414,7 @@ def _build_grouped_row_fake_quant_kernel(
                                 amax = T.alloc_var(_FP32, init=0.0)
                                 for j in range(block_cols):
                                     amax = T.max(amax, T.abs(T.Cast(_FP32, x_ub[i, j])))
-                                scale, _ = _fp8_scale_and_e8m0(amax, use_e8m0_scale)
+                                scale, _ = _fp8_scale_and_e8m0(amax, use_e8m0_scale, e8m0_guard_band)
                                 for j in range(block_cols):
                                     q = T.Cast(
                                         _FP8,
@@ -418,7 +434,7 @@ def _build_grouped_row_fake_quant_kernel(
                                     amax = T.alloc_var(_FP32, init=0.0)
                                     for j in range(block_cols):
                                         amax = T.max(amax, T.abs(T.Cast(_FP32, X[row, col_base + j])))
-                                    scale, _ = _fp8_scale_and_e8m0(amax, use_e8m0_scale)
+                                    scale, _ = _fp8_scale_and_e8m0(amax, use_e8m0_scale, e8m0_guard_band)
                                     for j in range(block_cols):
                                         q = T.Cast(
                                             _FP8,
@@ -440,10 +456,11 @@ def grouped_row_fake_quant_kernel(
     block_cols: int,
     in_dtype: str,
     scale_fmt: ScaleFormat | None,
+    e8m0_guard_band: float = 0.0,
 ):
     """Return a callable executing grouped row-wise QDQ on Ascend."""
     return _build_grouped_row_fake_quant_kernel(
-        num_groups, rows, cols, block_cols, in_dtype, scale_fmt is not None, _num_vector_cores()
+        num_groups, rows, cols, block_cols, in_dtype, scale_fmt is not None, _num_vector_cores(), e8m0_guard_band
     )
 
 
@@ -457,6 +474,7 @@ def _build_grouped_block_fake_quant_kernel(
     in_dtype: str,
     use_e8m0_scale: bool,
     num_cores: int,
+    e8m0_guard_band: float = 0.0,
 ):
     """Compile and cache 2D block QDQ over expert matrices on Ascend."""
     scale_rows = rows // block_rows
@@ -492,7 +510,7 @@ def _build_grouped_block_fake_quant_kernel(
                         amax_frag = T.alloc_fragment((1,), _FP32)
                         T.finalize_reducer(acc, amax_frag)
                         if T.get_thread_binding() == 0:
-                            scale, _ = _fp8_scale_and_e8m0(amax_frag[0], use_e8m0_scale)
+                            scale, _ = _fp8_scale_and_e8m0(amax_frag[0], use_e8m0_scale, e8m0_guard_band)
                             scale_ub[0] = scale
                         for i, j in T.Parallel(block_rows, block_cols):
                             sc = scale_ub[0]
@@ -511,7 +529,7 @@ def _build_grouped_block_fake_quant_kernel(
                         amax_frag = T.alloc_fragment((1,), _FP32)
                         T.finalize_reducer(acc, amax_frag)
                         if T.get_thread_binding() == 0:
-                            scale, _ = _fp8_scale_and_e8m0(amax_frag[0], use_e8m0_scale)
+                            scale, _ = _fp8_scale_and_e8m0(amax_frag[0], use_e8m0_scale, e8m0_guard_band)
                             scale_ub[0] = scale
                         for i, j in T.Parallel(block_rows, block_cols):
                             sc = scale_ub[0]
@@ -536,8 +554,17 @@ def grouped_block_fake_quant_kernel(
     block_cols: int,
     in_dtype: str,
     scale_fmt: ScaleFormat | None,
+    e8m0_guard_band: float = 0.0,
 ):
     """Return a callable executing grouped 2D block QDQ on Ascend."""
     return _build_grouped_block_fake_quant_kernel(
-        num_groups, rows, cols, block_rows, block_cols, in_dtype, scale_fmt is not None, _num_vector_cores()
+        num_groups,
+        rows,
+        cols,
+        block_rows,
+        block_cols,
+        in_dtype,
+        scale_fmt is not None,
+        _num_vector_cores(),
+        e8m0_guard_band,
     )

@@ -45,9 +45,12 @@ def _num_vector_cores() -> int:
     return _device_vector_cores(torch.npu.current_device())
 
 
-def _mxfp4_scale_and_e8m0(amax):
+def _mxfp4_scale_and_e8m0(amax, e8m0_guard_band: float = 0.0):
     """Match DeepSeek-V4's FP4 UE8M0 scale recipe and return (fp32_scale, e8m0_byte)."""
-    raw_scale = T.max(amax, _MIN_AMAX) * (1.0 / _FP4_MAX)
+    if e8m0_guard_band == 0.0:
+        raw_scale = T.max(amax, _MIN_AMAX) * (1.0 / _FP4_MAX)
+    else:
+        raw_scale = T.max(amax * (1.0 / (_FP4_MAX * (1.0 + e8m0_guard_band))), 2.0**-126)
     bits = T.reinterpret(raw_scale, _UINT32)
     exponent = (bits >> 23) & 0xFF
     mantissa = bits & ((1 << 23) - 1)
@@ -120,6 +123,7 @@ def _build_fp4_quant_kernel(
     in_dtype: str,
     dequant: bool,
     num_cores: int,
+    e8m0_guard_band: float = 0.0,
 ):
     """Compile and cache row-wise MXFP4 quantization on Ascend vector cores."""
     rows = T.dynamic("rows")
@@ -164,7 +168,7 @@ def _build_fp4_quant_kernel(
                             amax = T.alloc_var(_FP32, init=0.0)
                             for j in range(MXFP4_GROUP_SIZE):
                                 amax = T.max(amax, T.abs(T.Cast(_FP32, x_ub[i, j])))
-                            scale, e8m0 = _mxfp4_scale_and_e8m0(amax)
+                            scale, e8m0 = _mxfp4_scale_and_e8m0(amax, e8m0_guard_band)
                             s_ub[i] = e8m0
                             if dequant:
                                 for j in range(MXFP4_GROUP_SIZE):
@@ -190,7 +194,7 @@ def _build_fp4_quant_kernel(
                                 amax = T.alloc_var(_FP32, init=0.0)
                                 for j in range(MXFP4_GROUP_SIZE):
                                     amax = T.max(amax, T.abs(T.Cast(_FP32, X[row, col_base + j])))
-                                scale, e8m0 = _mxfp4_scale_and_e8m0(amax)
+                                scale, e8m0 = _mxfp4_scale_and_e8m0(amax, e8m0_guard_band)
                                 s_u8[row, col_group] = e8m0
                                 if dequant:
                                     for j in range(MXFP4_GROUP_SIZE):
@@ -220,9 +224,10 @@ def fp4_quant_kernel(
     cols: int,
     in_dtype: str,
     dequant: bool,
+    e8m0_guard_band: float = 0.0,
 ):
     """Return a callable executing Ascend row-wise MXFP4 quantization."""
-    return _build_fp4_quant_kernel(cols, in_dtype, dequant, _num_vector_cores())
+    return _build_fp4_quant_kernel(cols, in_dtype, dequant, _num_vector_cores(), e8m0_guard_band)
 
 
 @tilelang.jit(target="ascend")
@@ -232,6 +237,7 @@ def _build_fp4_grouped_fake_quant_kernel(
     cols: int,
     in_dtype: str,
     num_cores: int,
+    e8m0_guard_band: float = 0.0,
 ):
     """Compile and cache MXFP4 QDQ over independently allocated expert matrices on Ascend."""
     num_col_groups = cols // MXFP4_GROUP_SIZE
@@ -260,7 +266,7 @@ def _build_fp4_grouped_fake_quant_kernel(
                             amax = T.alloc_var(_FP32, init=0.0)
                             for j in range(MXFP4_GROUP_SIZE):
                                 amax = T.max(amax, T.abs(T.Cast(_FP32, x_ub[i, j])))
-                            scale, _ = _mxfp4_scale_and_e8m0(amax)
+                            scale, _ = _mxfp4_scale_and_e8m0(amax, e8m0_guard_band)
                             for j in range(MXFP4_GROUP_SIZE):
                                 v = T.clamp(T.Cast(_FP32, x_ub[i, j]) / scale, -_FP4_MAX, _FP4_MAX)
                                 x_ub[i, j] = T.Cast(in_dtype, _quant_dequant_e2m1(v) * scale)
@@ -276,7 +282,7 @@ def _build_fp4_grouped_fake_quant_kernel(
                                 amax = T.alloc_var(_FP32, init=0.0)
                                 for j in range(MXFP4_GROUP_SIZE):
                                     amax = T.max(amax, T.abs(T.Cast(_FP32, X[row, col_base + j])))
-                                scale, _ = _mxfp4_scale_and_e8m0(amax)
+                                scale, _ = _mxfp4_scale_and_e8m0(amax, e8m0_guard_band)
                                 for j in range(MXFP4_GROUP_SIZE):
                                     v = T.clamp(T.Cast(_FP32, X[row, col_base + j]) / scale, -_FP4_MAX, _FP4_MAX)
                                     Y[pid_g, row, col_base + j] = T.Cast(in_dtype, _quant_dequant_e2m1(v) * scale)
@@ -289,6 +295,7 @@ def fp4_grouped_fake_quant_kernel(
     rows: int,
     cols: int,
     in_dtype: str,
+    e8m0_guard_band: float = 0.0,
 ):
     """Return a callable executing grouped MXFP4 QDQ on Ascend."""
-    return _build_fp4_grouped_fake_quant_kernel(num_groups, rows, cols, in_dtype, _num_vector_cores())
+    return _build_fp4_grouped_fake_quant_kernel(num_groups, rows, cols, in_dtype, _num_vector_cores(), e8m0_guard_band)

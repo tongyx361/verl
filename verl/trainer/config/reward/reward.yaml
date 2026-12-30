@@ -83,6 +83,7 @@ reward_model:
       moe_activation: null
       ignore: []
       config_file: null
+      e8m0_guard_band: 0.0
     mtp: null
     disaggregation:
       enabled: false

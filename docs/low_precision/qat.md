@@ -1,6 +1,6 @@
 # Low-Precision Rollout and Quantization-Aware Training
 
-Last updated: 11/2/2026
+Last updated: 12/30/2026
 
 In RL training, rollout usually dominates the step time, and for large MoE models it is bound by memory capacity and bandwidth. Running rollout in low precision:
 
@@ -109,6 +109,7 @@ actor_rollout_ref:
       moe: FP8_BLOCK      # routed experts
       ignore: []          # extra layers kept in BF16: exact names or "re:<regex>"
       config_file: null   # path to a compressed-tensors quantization_config JSON
+      e8m0_guard_band: 0.0  # relative boundary guard band in [0.0, 1.0) before E8M0 weight-scale rounding
 ```
 
 - When `linear`, `moe` and `config_file` are all `null` (the default), the rollout runs in the model's native precision.
@@ -172,6 +173,7 @@ actor_rollout_ref:
       qat:
         enable: true
         mode: fp8   # FP8_BLOCK -> fp8, MXFP8 -> mxfp8, MXFP4 -> mxfp4, NVFP4 -> nvfp4
+        e8m0_guard_band: 0.0  # must match rollout.quantization.e8m0_guard_band for mxfp4/mxfp8/mxfp4_mxfp8
 ```
 
 QAT requires a quantized rollout: set `rollout.quantization` or use a checkpoint
@@ -184,7 +186,7 @@ gradients; parameter export invokes the same kernels without dequantization,
 making their quantized values and scales bit-exact by construction. NVFP4 is
 described below. Both FP4 modes apply only to routed experts.
 MXFP8 and MXFP4 generate E8M0 scales with DeepSeek's upward power-of-two
-rounding recipe. MXFP4 expert activations use the MXFP8 1x32 kernel
+rounding recipe. Setting `e8m0_guard_band` (for example `1e-3`, default `0.0`) divides each block's maximum magnitude by `(1 + e8m0_guard_band)` before upward power-of-two E8M0 rounding while clamping normalized weights to the format range, suppressing `2x` scale doublings at `Q_max * 2^k` boundaries during small-learning-rate updates; when QAT is enabled, `actor.megatron.qat.e8m0_guard_band` and `rollout.quantization.e8m0_guard_band` must match. MXFP4 expert activations use the MXFP8 1x32 kernel
 rather than FP4. Use `mxfp4_mxfp8` for the vLLM combination where dense linear
 layers also use MXFP8.
 Its `ignore_patterns` use Megatron module names and `fnmatch` syntax. Keep them aligned with the rollout ignore list; for Qwen3.5 MXFP8, add `*linear_attn.in_proj_a` and `*linear_attn.in_proj_b`.

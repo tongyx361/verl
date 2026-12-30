@@ -41,6 +41,7 @@ import torch
 if TYPE_CHECKING:
     from compressed_tensors.quantization import QuantizationArgs, QuantizationScheme
 
+from verl.workers.qat.kernel.e8m0 import validate_e8m0_guard_band
 from verl.workers.qat.quant_config import (
     DEFAULT_IGNORE,
     MOE_ACTIVATIONS,
@@ -133,6 +134,7 @@ def _compress_weight(
     scheme: "QuantizationScheme",
     *,
     global_scale: Optional[torch.Tensor] = None,
+    e8m0_guard_band: float = 0.0,
 ) -> dict[str, torch.Tensor]:
     """Quantize one module's weight into its compressed-tensors wire format.
 
@@ -140,6 +142,7 @@ def _compress_weight(
     export/QAT kernels. NVFP4, unsupported schemes, and CPU tensors retain the
     compressed-tensors implementation.
     """
+    guard = validate_e8m0_guard_band(e8m0_guard_band)
     preset = _preset_of(scheme)
     is_supported_device = weight.device.type in ("cuda", "npu")
     if is_supported_device and preset == ("FP8_BLOCK", None):
@@ -157,13 +160,14 @@ def _compress_weight(
             (1, scheme.weights.group_size),
             scale_dtype=torch.float8_e8m0fnu,
             scale_fmt="e8m0",
+            e8m0_guard_band=guard,
         )
         return {"weight_scale": scale.view(torch.uint8), "weight": quantized}
 
     if is_supported_device and preset == ("MXFP4", None):
         from verl.workers.qat.kernel.fp4 import fp4_quant
 
-        quantized, scale = fp4_quant(weight)
+        quantized, scale = fp4_quant(weight, e8m0_guard_band=guard)
         return {
             "weight_packed": quantized.view(torch.uint8),
             "weight_scale": scale.view(torch.uint8),
@@ -221,7 +225,8 @@ class CompressedTensorsWeightQuantizer:
     outputs. Everything else passes through unchanged.
     """
 
-    def __init__(self, ct_config: Mapping[str, Any]):
+    def __init__(self, ct_config: Mapping[str, Any], *, e8m0_guard_band: float = 0.0):
+        self.e8m0_guard_band = validate_e8m0_guard_band(e8m0_guard_band)
         self.ignore = list(ct_config.get("ignore") or [])
         self.schemes = _group_schemes(ct_config)
         self.linear_scheme = next((s for s in self.schemes if "Linear" in s.targets), None)
@@ -247,7 +252,10 @@ class CompressedTensorsWeightQuantizer:
             if rows % 2 or (rows // 2) % block_rows:
                 raise ValueError(f"gate/up rows ({rows // 2}) must be divisible by FP8 block rows ({block_rows})")
 
-        for output_name, value in _unpack_compressed_experts(name, _compress_weight(tensor, scheme)):
+        for output_name, value in _unpack_compressed_experts(
+            name,
+            _compress_weight(tensor, scheme, e8m0_guard_band=self.e8m0_guard_band),
+        ):
             prefix, key = output_name.rsplit(".", 1)
             yield f"{prefix}.{self._compressed_key(key)}", value
 
@@ -280,7 +288,7 @@ class CompressedTensorsWeightQuantizer:
                 yield name, tensor
                 continue
             prefix = name[: -len("weight")]
-            for key, value in _compress_weight(tensor, scheme).items():
+            for key, value in _compress_weight(tensor, scheme, e8m0_guard_band=self.e8m0_guard_band).items():
                 yield prefix + self._compressed_key(key), value
 
 
@@ -445,10 +453,10 @@ class Fp8ConfigWeightQuantizer(CompressedTensorsWeightQuantizer):
 class SGLangMxfp8WeightQuantizer:
     """Preserve CT MXFP8 numerics while emitting SGLang's native scale name."""
 
-    def __init__(self, ct_config: Mapping[str, Any]):
+    def __init__(self, ct_config: Mapping[str, Any], *, e8m0_guard_band: float = 0.0):
         if not is_all_mxfp8_config(ct_config):
             raise ValueError("SGLang native MXFP8 weight export requires every config group to use MXFP8")
-        self.compressed_tensors = CompressedTensorsWeightQuantizer(ct_config)
+        self.compressed_tensors = CompressedTensorsWeightQuantizer(ct_config, e8m0_guard_band=e8m0_guard_band)
 
     def __call__(self, weights: Iterable[tuple[str, torch.Tensor]]) -> Iterator[tuple[str, torch.Tensor]]:
         for name, tensor in self.compressed_tensors(weights):
@@ -492,6 +500,7 @@ def dispatch_rollout_weight_quantizer(
     moe_activation = getattr(rollout_quantization, "moe_activation", None)
     ignore = getattr(rollout_quantization, "ignore", None) or []
     config_file = getattr(rollout_quantization, "config_file", None)
+    e8m0_guard_band = validate_e8m0_guard_band(getattr(rollout_quantization, "e8m0_guard_band", 0.0))
     has_override = bool(linear or moe or config_file)
 
     hf_config = model_config.hf_config
@@ -521,6 +530,9 @@ def dispatch_rollout_weight_quantizer(
         quantization_config = _as_quantization_config(native)
 
     qat_mode = qat_config.mode if qat_config is not None and qat_config.enable else None
+    qat_e8m0_guard_band = (
+        validate_e8m0_guard_band(getattr(qat_config, "e8m0_guard_band", 0.0)) if qat_mode is not None else 0.0
+    )
     real_nvfp4 = real_nvfp4_bf16_layers is not None
     if quantization_config is None:
         if real_nvfp4:
@@ -558,6 +570,13 @@ def dispatch_rollout_weight_quantizer(
         )
     if quant_method == "compressed-tensors":
         _check_required_activations(quantization_config, "rollout quantization_config")
+        schemes = _group_schemes(quantization_config)
+        has_e8m0_weights = any(_preset_of(scheme) in {("MXFP8", None), ("MXFP4", None)} for scheme in schemes)
+        if e8m0_guard_band != 0.0 and not has_e8m0_weights:
+            raise ValueError(
+                f"rollout.quantization.e8m0_guard_band ({e8m0_guard_band}) requires at least one MXFP4 or MXFP8 "
+                "weight group in rollout quantization_config"
+            )
         qat_modes = qat_modes_for_config(quantization_config) if qat_mode is not None else set()
         if per_token:
             bf16_expert_layers = None
@@ -565,12 +584,21 @@ def dispatch_rollout_weight_quantizer(
                 from verl.workers.qat.low_precision import bf16_layer_indices, num_decoder_layers
 
                 bf16_expert_layers = bf16_layer_indices(num_decoder_layers(hf_config), *real_nvfp4_bf16_layers)
-            quantizer = NVFP4PerTokenWeightQuantizer(quantization_config, bf16_expert_layers=bf16_expert_layers)
+            quantizer = NVFP4PerTokenWeightQuantizer(
+                quantization_config,
+                bf16_expert_layers=bf16_expert_layers,
+            )
+            if e8m0_guard_band != 0.0:
+                quantizer.e8m0_guard_band = e8m0_guard_band
         elif getattr(rollout_config, "name", None) == "sglang" and is_all_mxfp8_config(quantization_config):
-            quantizer = SGLangMxfp8WeightQuantizer(quantization_config)
+            quantizer = SGLangMxfp8WeightQuantizer(quantization_config, e8m0_guard_band=e8m0_guard_band)
         else:
-            quantizer = CompressedTensorsWeightQuantizer(quantization_config)
+            quantizer = CompressedTensorsWeightQuantizer(quantization_config, e8m0_guard_band=e8m0_guard_band)
     elif "fp8" in quant_method:
+        if e8m0_guard_band != 0.0:
+            raise ValueError(
+                f"rollout.quantization.e8m0_guard_band ({e8m0_guard_band}) is not supported with native Fp8Config"
+            )
         qat_modes = {"fp8"}
         quantizer = Fp8ConfigWeightQuantizer(quantization_config, model_types=model_types)
     else:
@@ -580,4 +608,14 @@ def dispatch_rollout_weight_quantizer(
 
     if qat_mode is not None and qat_modes != {qat_mode}:
         raise ValueError(f"QAT mode {qat_mode!r} does not match rollout quantization (QAT modes {qat_modes})")
+    if qat_mode in {"mxfp8", "mxfp4", "mxfp4_mxfp8"} and qat_e8m0_guard_band != e8m0_guard_band:
+        raise ValueError(
+            f"QAT e8m0_guard_band ({qat_e8m0_guard_band}) must match "
+            f"rollout.quantization.e8m0_guard_band ({e8m0_guard_band}) to preserve bitwise QAT-rollout alignment"
+        )
+    if qat_mode in {"fp8", "nvfp4"} and qat_e8m0_guard_band != 0.0:
+        raise ValueError(
+            f"QAT e8m0_guard_band ({qat_e8m0_guard_band}) is supported only for E8M0 weight modes "
+            f"('mxfp8', 'mxfp4', 'mxfp4_mxfp8'), got mode={qat_mode!r}"
+        )
     return quantizer

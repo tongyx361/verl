@@ -19,6 +19,8 @@ from typing import Literal
 
 import torch
 
+from .e8m0 import validate_e8m0_guard_band
+
 __all__ = ["fp8_grouped_fake_quant", "fp8_quant"]
 
 _E8M0 = "float8_e8m0fnu"
@@ -68,8 +70,10 @@ def fp8_grouped_fake_quant(
     block_shape: Sequence[int] = (128, 128),
     *,
     scale_fmt: ScaleFormat | None = None,
+    e8m0_guard_band: float = 0.0,
 ) -> torch.Tensor:
     """Fake-quantize separate expert matrices without first stacking their inputs."""
+    guard = validate_e8m0_guard_band(e8m0_guard_band)
     if not tensors:
         raise ValueError("fp8_grouped_fake_quant expects at least one tensor")
     first = tensors[0]
@@ -81,6 +85,8 @@ def fp8_grouped_fake_quant(
         raise TypeError(f"fp8_grouped_fake_quant supports BF16, FP16, and FP32 inputs, got {first.dtype}")
     if scale_fmt not in (None, "e8m0", "ue8m0"):
         raise ValueError(f"scale_fmt must be None, 'e8m0', or 'ue8m0', got {scale_fmt!r}")
+    if guard != 0.0 and scale_fmt is None:
+        raise ValueError("e8m0_guard_band requires scale_fmt='e8m0' or 'ue8m0'")
     if any(
         tensor.shape != first.shape or tensor.dtype != first.dtype or tensor.device != first.device
         for tensor in tensors
@@ -108,6 +114,7 @@ def fp8_grouped_fake_quant(
             block_cols,
             _TORCH_TO_TILELANG_DTYPE[first.dtype],
             scale_fmt,
+            guard,
         )
     else:
         kernel = backend_kernels.grouped_block_fake_quant_kernel(
@@ -116,6 +123,7 @@ def fp8_grouped_fake_quant(
             block_cols,
             _TORCH_TO_TILELANG_DTYPE[first.dtype],
             scale_fmt,
+            guard,
         )
     kernel(pointer_table, output)
     return output
@@ -128,6 +136,7 @@ def fp8_quant(
     scale_dtype: torch.dtype = torch.float32,
     scale_fmt: ScaleFormat | None = None,
     dequant: bool = False,
+    e8m0_guard_band: float = 0.0,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Quantize the last two dimensions of a tensor in independent FP8 blocks.
 
@@ -144,11 +153,15 @@ def fp8_quant(
             both select DeepSeek's upward power-of-two rounding recipe.
         dequant: Return the fused quantize-dequantize result in ``x.dtype``.
             Otherwise return the FP8 tensor and its scales.
+        e8m0_guard_band: Optional relative boundary guard band in ``[0.0, 1.0)``
+            applied before upward power-of-two E8M0 scale rounding when
+            ``scale_fmt`` is ``"e8m0"`` or ``"ue8m0"``.
     Returns:
         If ``dequant`` is false, ``(quantized, scales)``. The scale shape is
         ``x.shape[:-2] + (ceil(rows / block_rows), ceil(cols / block_cols))``.
         If ``dequant`` is true, only the dequantized tensor is returned.
     """
+    guard = validate_e8m0_guard_band(e8m0_guard_band)
     if x.ndim < 2:
         raise ValueError(f"fp8_quant expects at least two dimensions, got shape {tuple(x.shape)}")
     if x.device.type not in ("cuda", "npu"):
@@ -159,6 +172,8 @@ def fp8_quant(
         raise ValueError(f"fp8_quant does not support empty matrix dimensions, got shape {tuple(x.shape)}")
     if scale_fmt not in (None, "e8m0", "ue8m0"):
         raise ValueError(f"scale_fmt must be None, 'e8m0', or 'ue8m0', got {scale_fmt!r}")
+    if guard != 0.0 and scale_fmt is None:
+        raise ValueError("e8m0_guard_band requires scale_fmt='e8m0' or 'ue8m0'")
     if scale_dtype not in (torch.float32, torch.float8_e8m0fnu):
         raise TypeError(f"scale_dtype must be torch.float32 or torch.float8_e8m0fnu, got {scale_dtype}")
     if scale_dtype == torch.float8_e8m0fnu and scale_fmt is None:
@@ -189,6 +204,7 @@ def fp8_quant(
             tl_scale_dtype,
             scale_fmt,
             dequant,
+            guard,
         )
     else:
         kernel = backend_kernels.block_quant_kernel(
@@ -199,6 +215,7 @@ def fp8_quant(
             tl_scale_dtype,
             scale_fmt,
             dequant,
+            guard,
         )
     kernel(
         x.view(-1, cols),

@@ -160,12 +160,20 @@ class QATEngineConfig(BaseConfig):
         mode (str): Quantization mode, "fp8", "mxfp8", "mxfp4", or "nvfp4", default "fp8"
         group_size (int): Group size for blockwise quantization, default 16
         ignore_patterns (list[str]): Module name patterns to exclude from quantization
+        e8m0_guard_band (float): Relative boundary guard band in [0.0, 1.0) before upward E8M0 weight-scale
+            rounding for MXFP4/MXFP8 QAT, default 0.0
     """
 
     enable: bool = False
     mode: str = "fp8"
     group_size: int = 16
     ignore_patterns: list[str] = field(default_factory=lambda: ["lm_head", "embed_tokens", "re:.*mlp.gate$"])
+    e8m0_guard_band: float = 0.0
+
+    def __post_init__(self) -> None:
+        from verl.workers.qat.kernel.e8m0 import validate_e8m0_guard_band
+
+        object.__setattr__(self, "e8m0_guard_band", validate_e8m0_guard_band(self.e8m0_guard_band))
 
 
 @dataclass

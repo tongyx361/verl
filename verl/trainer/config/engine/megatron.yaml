@@ -149,3 +149,5 @@ qat:
   ignore_patterns:
     - "lm_head"
     - "*mlp.gate"
+  # Relative boundary guard band in [0.0, 1.0) before upward E8M0 weight-scale rounding (MXFP4/MXFP8)
+  e8m0_guard_band: 0.0

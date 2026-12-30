@@ -51,14 +51,17 @@ def _encode_e2m1(values: torch.Tensor) -> torch.Tensor:
     return codes | (torch.signbit(values).to(torch.uint8) << 3)
 
 
-def _reference(x: torch.Tensor, dequant: bool):
+def _reference(x: torch.Tensor, dequant: bool, *, e8m0_guard_band: float = 0.0):
     # Ascend's aclnnPow flushes 2^-126 to 0 and aclnnInplaceCopy lacks fp32->e8m0 casts,
     # so compute the IEEE-754 reference on CPU for NPU inputs.
     ref_x = x.cpu() if x.device.type == "npu" else x
     cols = ref_x.shape[-1]
     blocks = ref_x.float().reshape(-1, cols // 32, 32)
     amax = blocks.abs().amax(dim=-1, keepdim=True)
-    scales = amax.clamp_min(6.0 * (2.0**-126)) / 6.0
+    if e8m0_guard_band == 0.0:
+        scales = amax.clamp_min(6.0 * (2.0**-126)) / 6.0
+    else:
+        scales = (amax / (6.0 * (1.0 + e8m0_guard_band))).clamp_min(2.0**-126)
     scales = torch.pow(2.0, torch.ceil(torch.log2(scales)))
     codes = _encode_e2m1((blocks / scales).clamp(-6.0, 6.0))
     logical = _FP4_LEVELS.to(ref_x.device)[(codes & 0x7).long()]
@@ -109,3 +112,24 @@ def test_fp4_grouped_fake_quant_matches_fp4_quant(dtype, shape):
     expected = torch.stack([fp4_quant(tensor, dequant=True) for tensor in tensors], dim=0)
 
     assert torch.equal(actual, expected)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_fp4_quant_and_grouped_fake_quant_e8m0_guard_band(dtype):
+    row_at_cliff = torch.linspace(-1.0, 1.0, 32, device=DEVICE_NAME, dtype=torch.float32)
+    row_at_cliff[0] = 6.003  # Inside 1e-3 guard band above 6.0 -> keeps scale=1.0
+    row_above_band = row_at_cliff.clone()
+    row_above_band[0] = 6.012  # Above 6.006 -> advances scale to 2.0
+    x = torch.stack([torch.zeros_like(row_at_cliff), row_at_cliff, row_above_band]).to(dtype)
+
+    q_guard, s_guard = fp4_quant(x, e8m0_guard_band=1e-3)
+    dq_guard = fp4_quant(x, dequant=True, e8m0_guard_band=1e-3)
+    exp_q, exp_s = _reference(x, dequant=False, e8m0_guard_band=1e-3)
+    exp_dq = _reference(x, dequant=True, e8m0_guard_band=1e-3)
+
+    assert torch.equal(q_guard.view(torch.uint8), exp_q.view(torch.uint8))
+    assert torch.equal(s_guard.view(torch.uint8), exp_s.view(torch.uint8))
+    assert torch.equal(dq_guard, exp_dq)
+
+    grouped = fp4_grouped_fake_quant((x, x), e8m0_guard_band=1e-3)
+    assert torch.equal(grouped, torch.stack((dq_guard, dq_guard), dim=0))

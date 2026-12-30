@@ -29,6 +29,8 @@ from modelopt.torch.quantization.nn.modules.tensor_quantizer import (
     register_quant_backend,
 )
 
+from verl.workers.qat.kernel.e8m0 import validate_e8m0_guard_band
+
 _FP8_BLOCK_BACKEND = "verl_fp8_block"
 _MXFP8_BACKEND = "verl_mxfp8"
 _MXFP4_BACKEND = "verl_mxfp4"
@@ -46,73 +48,97 @@ class _Fp8FakeQuant(torch.autograd.Function):
         block_rows: int,
         block_cols: int,
         scale_fmt: str | None,
+        e8m0_guard_band: float = 0.0,
     ) -> torch.Tensor:
         from verl.workers.qat.kernel.fp8 import fp8_quant
 
         rows, cols = x.shape[-2:]
         pad_rows, pad_cols = -rows % block_rows, -cols % block_cols
         padded = F.pad(x, (0, pad_cols, 0, pad_rows)) if pad_rows or pad_cols else x
-        dq = fp8_quant(padded.detach(), (block_rows, block_cols), scale_fmt=scale_fmt, dequant=True)
+        dq = fp8_quant(
+            padded.detach(),
+            (block_rows, block_cols),
+            scale_fmt=scale_fmt,
+            dequant=True,
+            e8m0_guard_band=e8m0_guard_band,
+        )
         return dq[..., :rows, :cols]
 
     @staticmethod
     def backward(ctx, grad):
-        return grad, None, None, None
+        return grad, None, None, None, None
+
+
+def _quantizer_e8m0_guard_band(quantizer) -> float:
+    extra = getattr(quantizer, "backend_extra_args", None) or {}
+    return float(extra.get("e8m0_guard_band", 0.0))
 
 
 def _fp8_block_backend(inputs: torch.Tensor, quantizer) -> torch.Tensor:
     block_rows, block_cols = quantizer.backend_extra_args["block_sizes"]
-    return _Fp8FakeQuant.apply(inputs, block_rows, block_cols, None)
+    return _Fp8FakeQuant.apply(inputs, block_rows, block_cols, None, 0.0)
 
 
 def _mxfp8_backend(inputs: torch.Tensor, quantizer) -> torch.Tensor:
-    return _Fp8FakeQuant.apply(inputs, 1, 32, "e8m0")
+    return _Fp8FakeQuant.apply(inputs, 1, 32, "e8m0", _quantizer_e8m0_guard_band(quantizer))
 
 
 class _Mxfp4FakeQuant(torch.autograd.Function):
     """TileLang MXFP4 fake quantization with STE."""
 
     @staticmethod
-    def forward(ctx, x: torch.Tensor) -> torch.Tensor:
+    def forward(ctx, x: torch.Tensor, e8m0_guard_band: float = 0.0) -> torch.Tensor:
         from verl.workers.qat.kernel.fp4 import fp4_quant
 
-        return fp4_quant(x.detach(), dequant=True)
+        return fp4_quant(x.detach(), dequant=True, e8m0_guard_band=e8m0_guard_band)
 
     @staticmethod
     def backward(ctx, grad):
-        return grad
+        return grad, None
 
 
 def _mxfp4_backend(inputs: torch.Tensor, quantizer) -> torch.Tensor:
-    return _Mxfp4FakeQuant.apply(inputs)
+    return _Mxfp4FakeQuant.apply(inputs, _quantizer_e8m0_guard_band(quantizer))
 
 
 class _GroupedFp8FakeQuant(torch.autograd.Function):
     """Pointer-table FP8 QDQ with an STE back to separate expert parameters."""
 
     @staticmethod
-    def forward(ctx, block_rows: int, block_cols: int, scale_fmt: str | None, *weights: torch.Tensor):
+    def forward(
+        ctx,
+        block_rows: int,
+        block_cols: int,
+        scale_fmt: str | None,
+        e8m0_guard_band: float,
+        *weights: torch.Tensor,
+    ):
         from verl.workers.qat.kernel.fp8 import fp8_grouped_fake_quant
 
-        return fp8_grouped_fake_quant(weights, (block_rows, block_cols), scale_fmt=scale_fmt)
+        return fp8_grouped_fake_quant(
+            weights,
+            (block_rows, block_cols),
+            scale_fmt=scale_fmt,
+            e8m0_guard_band=e8m0_guard_band,
+        )
 
     @staticmethod
     def backward(ctx, grad):
-        return None, None, None, *grad.unbind(0)
+        return None, None, None, None, *grad.unbind(0)
 
 
 class _GroupedMxfp4FakeQuant(torch.autograd.Function):
     """Pointer-table MXFP4 QDQ with an STE back to separate expert parameters."""
 
     @staticmethod
-    def forward(ctx, *weights: torch.Tensor):
+    def forward(ctx, e8m0_guard_band: float, *weights: torch.Tensor):
         from verl.workers.qat.kernel.fp4 import fp4_grouped_fake_quant
 
-        return fp4_grouped_fake_quant(weights)
+        return fp4_grouped_fake_quant(weights, e8m0_guard_band=e8m0_guard_band)
 
     @staticmethod
     def backward(ctx, grad):
-        return tuple(grad.unbind(0))
+        return None, *grad.unbind(0)
 
 
 class _Nvfp4FakeQuant(torch.autograd.Function):
@@ -194,17 +220,21 @@ def _modelopt_quantizer_cfg(preset: dict, quantizer_name: str) -> dict:
     return copy.deepcopy(next(entry["cfg"] for entry in entries if entry["quantizer_name"] == quantizer_name))
 
 
-def _mxfp8_quantize_config() -> tuple[list[dict], None]:
+def _mxfp8_quantize_config(*, e8m0_guard_band: float = 0.0) -> tuple[list[dict], None]:
     """ModelOpt MXFP8 numerics executed by verl's export-shared TileLang kernel."""
     quant_cfg = mtq.normalize_quant_cfg_list(copy.deepcopy(mtq.MXFP8_DEFAULT_CFG["quant_cfg"]))
     for entry in quant_cfg:
         cfg = entry.get("cfg")
         if cfg is not None and entry.get("enable", True):
             cfg["backend"] = _MXFP8_BACKEND
+            if e8m0_guard_band != 0.0 and entry["quantizer_name"].endswith("weight_quantizer"):
+                extra = dict(cfg.get("backend_extra_args") or {})
+                extra["e8m0_guard_band"] = e8m0_guard_band
+                cfg["backend_extra_args"] = extra
     return quant_cfg, None
 
 
-def _mxfp4_quantize_config(*, dense_mxfp8: bool) -> tuple[list[dict], None]:
+def _mxfp4_quantize_config(*, dense_mxfp8: bool, e8m0_guard_band: float = 0.0) -> tuple[list[dict], None]:
     """MXFP4 routed-expert weights with MXFP8 activations.
 
     ModelOpt has native MXFP4/MXFP4 and MXFP8/MXFP8 presets but no MXFP4/MXFP8
@@ -212,12 +242,16 @@ def _mxfp4_quantize_config(*, dense_mxfp8: bool) -> tuple[list[dict], None]:
     from the former with the input numerics from the latter.
     """
     if dense_mxfp8:
-        quant_cfg, _ = _mxfp8_quantize_config()
+        quant_cfg, _ = _mxfp8_quantize_config(e8m0_guard_band=e8m0_guard_band)
     else:
         quant_cfg = [{"quantizer_name": "*", "enable": False}]
 
     weight_cfg = _modelopt_quantizer_cfg(mtq.MXFP4_DEFAULT_CFG, "*weight_quantizer")
     weight_cfg["backend"] = _MXFP4_BACKEND
+    if e8m0_guard_band != 0.0:
+        extra = dict(weight_cfg.get("backend_extra_args") or {})
+        extra["e8m0_guard_band"] = e8m0_guard_band
+        weight_cfg["backend_extra_args"] = extra
     input_cfg = _modelopt_quantizer_cfg(mtq.MXFP8_DEFAULT_CFG, "*input_quantizer")
     input_cfg["backend"] = _MXFP8_BACKEND
     quant_cfg.extend(
@@ -269,10 +303,18 @@ def _ignore_patterns_to_quant_cfg(ignore_patterns: list[str]) -> list[dict]:
 def build_quantize_config(
     qat_mode: str,
     ignore_patterns: list[str] | None = None,
+    *,
+    e8m0_guard_band: float = 0.0,
 ) -> dict:
     """Build a complete ModelOpt quantization config for ``mtq.quantize``."""
     if qat_mode not in _SUPPORTED_QAT_MODES:
         raise ValueError(f"Supported QAT modes are {sorted(_SUPPORTED_QAT_MODES)}, got: {qat_mode}")
+    guard = validate_e8m0_guard_band(e8m0_guard_band)
+    if guard != 0.0 and qat_mode not in ("mxfp8", "mxfp4", "mxfp4_mxfp8"):
+        raise ValueError(
+            f"e8m0_guard_band ({guard}) is supported only for E8M0 weight QAT modes "
+            f"('mxfp8', 'mxfp4', 'mxfp4_mxfp8'), got mode={qat_mode!r}"
+        )
 
     if ignore_patterns is None:
         ignore_patterns = []
@@ -280,9 +322,12 @@ def build_quantize_config(
     ignore_cfg = _ignore_patterns_to_quant_cfg(ignore_patterns)
 
     if qat_mode == "mxfp8":
-        quant_cfg, algorithm = _mxfp8_quantize_config()
+        quant_cfg, algorithm = _mxfp8_quantize_config(e8m0_guard_band=guard)
     elif qat_mode in ("mxfp4", "mxfp4_mxfp8"):
-        quant_cfg, algorithm = _mxfp4_quantize_config(dense_mxfp8=qat_mode == "mxfp4_mxfp8")
+        quant_cfg, algorithm = _mxfp4_quantize_config(
+            dense_mxfp8=qat_mode == "mxfp4_mxfp8",
+            e8m0_guard_band=guard,
+        )
     elif qat_mode == "nvfp4":
         quant_cfg, algorithm = _nvfp4_quantize_config()
     else:
@@ -362,12 +407,18 @@ def _group_fake_quant_weights(
     _assert_grouped_scale_boundaries(weights, first)
     if first.backend == _FP8_BLOCK_BACKEND:
         block_rows, block_cols = first.backend_extra_args["block_sizes"]
-        quantized = _GroupedFp8FakeQuant.apply(block_rows, block_cols, None, *weights)
+        quantized = _GroupedFp8FakeQuant.apply(block_rows, block_cols, None, 0.0, *weights)
     elif first.backend == _MXFP8_BACKEND:
-        quantized = _GroupedFp8FakeQuant.apply(1, first.block_sizes[-1], "e8m0", *weights)
+        quantized = _GroupedFp8FakeQuant.apply(
+            1,
+            first.block_sizes[-1],
+            "e8m0",
+            _quantizer_e8m0_guard_band(first),
+            *weights,
+        )
     else:
         assert first.backend == _MXFP4_BACKEND
-        quantized = _GroupedMxfp4FakeQuant.apply(*weights)
+        quantized = _GroupedMxfp4FakeQuant.apply(_quantizer_e8m0_guard_band(first), *weights)
     assert quantized.shape == (len(weights), *weights[0].shape)
     return quantized.unbind(0)
 
@@ -411,9 +462,11 @@ def apply_qat(
     model: nn.Module,
     qat_mode: str,
     ignore_patterns: list[str] | None = None,
+    *,
+    e8m0_guard_band: float = 0.0,
 ) -> nn.Module:
     """Apply Quantization-Aware Training to a Megatron model."""
-    config = build_quantize_config(qat_mode, ignore_patterns)
+    config = build_quantize_config(qat_mode, ignore_patterns, e8m0_guard_band=e8m0_guard_band)
     _patch_te_grouped_weight_fake_quant()
     mtq.quantize(model, config)
     return model
@@ -438,7 +491,13 @@ def apply_qat_to_modules(modules, qat_config):
     ignore_patterns = _get_qat_field(qat_config, "ignore_patterns", None)
     if ignore_patterns is not None:
         ignore_patterns = list(ignore_patterns)
+    e8m0_guard_band = validate_e8m0_guard_band(_get_qat_field(qat_config, "e8m0_guard_band", 0.0))
 
     for i in range(len(modules)):
-        modules[i] = apply_qat(modules[i], qat_mode, ignore_patterns=ignore_patterns)
+        modules[i] = apply_qat(
+            modules[i],
+            qat_mode,
+            ignore_patterns=ignore_patterns,
+            e8m0_guard_band=e8m0_guard_band,
+        )
     return modules
