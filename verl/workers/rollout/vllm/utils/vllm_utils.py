@@ -360,9 +360,26 @@ class vLLMColocateWorkerExtension:
             pin_memory = is_pin_memory_available()
 
         received_engram_from_ipc = False
+        qat_ev_dir = os.environ.get("VERL_QAT_EVIDENCE_DIR", "").strip()
+        if lora_weights is None and qat_ev_dir and not hasattr(self, "_qat_ipc_refit_version"):
+            from verl.utils.qat.dual_align import infer_initial_qat_ipc_version
+
+            self._qat_ipc_refit_version = infer_initial_qat_ipc_version(qat_ev_dir)
+        qat_ipc_version = getattr(self, "_qat_ipc_refit_version", 0)
+        qat_ipc_sample: dict[str, torch.Tensor] | None = None
+        if lora_weights is None and qat_ev_dir:
+            from verl.utils.qat.dual_align import should_record_qat_step
+
+            self._qat_ipc_refit_version = qat_ipc_version + 1
+            if should_record_qat_step(qat_ipc_version):
+                qat_ipc_sample = {}
 
         def on_bucket_received(weights: list[tuple[str, torch.Tensor]], is_last: bool) -> None:
             nonlocal received_engram_from_ipc
+            if qat_ipc_sample is not None:
+                from verl.utils.qat.dual_align import capture_qat_ipc_bucket
+
+                capture_qat_ipc_bucket(qat_ipc_sample, weights)
             if lora_weights is not None:
                 # Copy: add_lora keeps these past the callback (reused IPC buffer, #6454). One CPU block per
                 # bucket in vLLM's LoRA dtype turns vLLM's per-tensor cast and pin_memory into no-ops.
@@ -413,6 +430,10 @@ class vLLMColocateWorkerExtension:
         with reload_context:
             with mtp_load_context():
                 receiver.receive_weights(on_bucket_received=on_bucket_received)
+            if qat_ipc_sample is not None:
+                from verl.utils.qat.dual_align import finalize_qat_ipc_receipt
+
+                finalize_qat_ipc_receipt(qat_ipc_sample, qat_ipc_version)
             if lora_weights is None:
                 self._sync_engram_weights_if_needed(received_engram_from_ipc=received_engram_from_ipc)
 

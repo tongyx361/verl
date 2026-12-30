@@ -367,9 +367,14 @@ class MegatronEngine(BaseEngine):
                 virtual_pipeline_size=self.engine_config.virtual_pipeline_model_parallel_size,
             )
         if bool(override_transformer_config.get("fp8")):
-            install_te_direct_fp32_master_cast(
-                enabled=bool(getattr(self.engine_config, "export_fp32_master_weights", True))
+            from verl.workers.engine.megatron.utils.qat_dual_align import resolve_qat_routes
+
+            qat_train_route, qat_rollout_route = resolve_qat_routes(
+                export_fp32_master_weights=bool(getattr(self.engine_config, "export_fp32_master_weights", True))
             )
+            self._qat_train_route = qat_train_route
+            self._qat_rollout_route = qat_rollout_route
+            install_te_direct_fp32_master_cast(enabled=(qat_train_route == "direct"))
         if self.is_value_model:
             # A value head cannot share weights with the vocabulary embedding. Force the HF
             # flag off and record it for the checkpoint manager. Apply the
@@ -732,8 +737,10 @@ class MegatronEngine(BaseEngine):
         pending_unquant_sd = getattr(self, "_pending_unquantized_cpu_sd", None)
         if pending_unquant_sd is not None:
             from verl.workers.engine.megatron.utils.fp8_param import sync_fp32_master_weights_to_model
+            from verl.workers.engine.megatron.utils.qat_dual_align import maybe_apply_qat_subgrid_unquantized_sd
 
             self._pending_unquantized_cpu_sd = None
+            maybe_apply_qat_subgrid_unquantized_sd(pending_unquant_sd)
             sync_fp32_master_weights_to_model(
                 self.module,
                 self.optimizer,
@@ -1009,6 +1016,12 @@ class MegatronEngine(BaseEngine):
         self.checkpoint_mananager.load_checkpoint(
             local_path=local_path, hdfs_path=hdfs_path, del_local_after_load=del_local_after_load
         )
+        if local_path:
+            import re as _re
+
+            _m = _re.search(r"global_step_(\d+)", str(local_path))
+            if _m is not None:
+                self._qat_refit_version = int(_m.group(1))
         self._hf_export_tasks = None
         pop_unquant = getattr(self.checkpoint_mananager, "pop_loaded_unquantized_cpu_state", None)
         loaded_unquant_sd = pop_unquant() if callable(pop_unquant) else None
@@ -1357,15 +1370,31 @@ class MegatronEngine(BaseEngine):
         # when lora adapter only, we only load adapter weights when base sync is done, otherwise load all weights
         load_megatron_model_to_gpu(self.module, load_grad=False, load_frozen_params=not adapter_only)
         use_fp32_export = not adapter_only and not non_merge_lora_sync and self._should_export_fp32_master_weights()
+        is_dual_state = bool(getattr(self, "_fp8_param_dual_state", False))
+        qat_route_override = bool(
+            os.environ.get("VERL_QAT_TRAIN_ROUTE", "").strip()
+            or os.environ.get("VERL_QAT_ROLLOUT_ROUTE", "").strip()
+            or os.environ.get("VERL_QAT_EVIDENCE_DIR", "").strip()
+        )
         direct_fp8_block_export = False
-        if not adapter_only and not non_merge_lora_sync and getattr(self, "_fp8_param_dual_state", False):
-            from verl.workers.engine.megatron.utils.fp8_param import can_direct_export_fp8_block_to_rollout
-
-            direct_fp8_block_export = can_direct_export_fp8_block_to_rollout(
-                self._rollout_weight_quantizer,
-                fp8_param_moe_only=getattr(self, "_fp8_param_moe_only", False),
-                tf_config=getattr(self, "tf_config", None),
+        qat_train_route, qat_rollout_route = "direct", "direct"
+        if not adapter_only and not non_merge_lora_sync and (is_dual_state or qat_route_override):
+            from verl.workers.engine.megatron.utils.qat_dual_align import (
+                qat_routes_allow_zero_requant_export,
+                resolve_qat_routes,
             )
+
+            qat_train_route, qat_rollout_route = resolve_qat_routes(
+                export_fp32_master_weights=bool(getattr(self.engine_config, "export_fp32_master_weights", True))
+            )
+            if is_dual_state:
+                from verl.workers.engine.megatron.utils.fp8_param import can_direct_export_fp8_block_to_rollout
+
+                direct_fp8_block_export = can_direct_export_fp8_block_to_rollout(
+                    self._rollout_weight_quantizer,
+                    fp8_param_moe_only=getattr(self, "_fp8_param_moe_only", False),
+                    tf_config=getattr(self, "tf_config", None),
+                ) and qat_routes_allow_zero_requant_export(qat_train_route, qat_rollout_route)
         conversion_tasks = None
         if adapter_only:
             export_kwargs = {}
@@ -1450,9 +1479,39 @@ class MegatronEngine(BaseEngine):
                 self._fp32_overlay_hf_path,
                 allow_dtype_promotion=self.optimizer is None or conversion_tasks is None,
             )
+        qat_probe_capture: dict[str, torch.Tensor] | None = (
+            {} if ((is_dual_state or qat_route_override) and os.environ.get("VERL_QAT_EVIDENCE_DIR")) else None
+        )
+        if (
+            (is_dual_state or qat_route_override)
+            and not adapter_only
+            and not non_merge_lora_sync
+            and not direct_fp8_block_export
+        ):
+            from verl.workers.engine.megatron.utils.qat_dual_align import apply_rollout_route_to_exported_params
+
+            per_tensor_param = apply_rollout_route_to_exported_params(
+                per_tensor_param, qat_rollout_route, probe_capture=qat_probe_capture
+            )
         if self._rollout_weight_quantizer is not None and not adapter_only:
             # QAT-trained master weights quantize to the same values the fake quant used in training.
             per_tensor_param = self._rollout_weight_quantizer(per_tensor_param)
+        if (
+            (is_dual_state or qat_route_override)
+            and not adapter_only
+            and not non_merge_lora_sync
+            and os.environ.get("VERL_QAT_EVIDENCE_DIR")
+        ):
+            from verl.workers.engine.megatron.utils.qat_dual_align import wrap_qat_sender_witness
+
+            per_tensor_param = wrap_qat_sender_witness(
+                self,
+                per_tensor_param,
+                train_route=qat_train_route,
+                rollout_route=qat_rollout_route,
+                direct_fp8_block_export=direct_fp8_block_export,
+                probe_capture=qat_probe_capture,
+            )
 
         return per_tensor_param, peft_config
 

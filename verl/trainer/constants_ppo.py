@@ -281,6 +281,10 @@ def get_ppo_ray_runtime_env(config=None):
         "NVTE_BATCH_MHA_P2P_COMM",
         "NVTE_FP8_BLOCK_SCALING_FP32_SCALES",
         "NVTE_TORCH_COMPILE",
+        "VERL_QAT_TRAIN_ROUTE",
+        "VERL_QAT_ROLLOUT_ROUTE",
+        "VERL_QAT_SUBGRID_INIT",
+        "VERL_QAT_EVIDENCE_DIR",
         *BATCH_INVARIANT_ENV,
     ):
         val = os.environ.get(key)

@@ -200,6 +200,23 @@ case "${TRAIN_BACKEND}" in
         #   - full_fp8_bf16_param: Stock FP8 blockwise compute with BF16 working weights (fp8_param=False)
         ACTOR_FP8_MODE=${ACTOR_FP8_MODE:-none}
         ACTOR_EXPORT_FP32_MASTER_WEIGHTS=${ACTOR_EXPORT_FP32_MASTER_WEIGHTS:-}
+        # Optional 2x2 QAT dual-end routing controls (default: follow ACTOR_EXPORT_FP32_MASTER_WEIGHTS):
+        #   VERL_QAT_TRAIN_ROUTE=direct|round_bf16
+        #   VERL_QAT_ROLLOUT_ROUTE=direct|round_bf16
+        #   VERL_QAT_SUBGRID_INIT=0|1
+        #   VERL_QAT_EVIDENCE_DIR=/path/to/receipts
+        if [ -n "${VERL_QAT_TRAIN_ROUTE:-}" ]; then
+            export VERL_QAT_TRAIN_ROUTE
+        fi
+        if [ -n "${VERL_QAT_ROLLOUT_ROUTE:-}" ]; then
+            export VERL_QAT_ROLLOUT_ROUTE
+        fi
+        if [ -n "${VERL_QAT_SUBGRID_INIT:-}" ]; then
+            export VERL_QAT_SUBGRID_INIT
+        fi
+        if [ -n "${VERL_QAT_EVIDENCE_DIR:-}" ]; then
+            export VERL_QAT_EVIDENCE_DIR
+        fi
         if [ "${ACTOR_FP8_MODE}" != "none" ]; then
             # With ACTOR_CP=4, dynamic microbatching packs PPO_MAX_TOKEN_LEN_PER_GPU * ACTOR_CP tokens per
             # microbatch (16384 * 4 = 65536 tokens = 2x MAX_MODEL_LEN). Keeping per-GPU tokens at 16384

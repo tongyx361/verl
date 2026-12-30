@@ -164,12 +164,19 @@ class BaseCheckpointManager:
     def remove_previous_save_local_path(self, path):
         if isinstance(path, str):
             path = [path]
+        is_dist = torch.distributed.is_available() and torch.distributed.is_initialized()
+        rank = torch.distributed.get_rank() if is_dist else 0
         for p in path:
             abs_path = os.path.abspath(p)
+            if is_dist and rank != 0 and abs_path.startswith("/mnt/hdfs"):
+                continue
             print(f"Checkpoint manager remove previous save local path: {abs_path}")
             if not os.path.exists(abs_path):
                 continue
-            shutil.rmtree(abs_path, ignore_errors=True)
+            try:
+                shutil.rmtree(abs_path, ignore_errors=True)
+            except OSError:
+                pass
 
     def ensure_checkpoint_capacity(self, max_ckpt_to_keep: int):
         """
